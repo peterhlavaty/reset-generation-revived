@@ -1547,3 +1547,30 @@ fn a_tailscale_friend_is_at_home_on_a_lan_relay() {
     assert_eq!(g["games"][0][5], 1, "home");
     assert_eq!(seats(&lan.texts()), Some(vec!["Pia"]));
 }
+
+/// On a LAN relay (`lan_home`: the desktop game's own relay) every game is at home, whatever the
+/// addresses: a friend over Hamachi (25.0.0.0/8, public address space) is seated in the relay's
+/// own game by itself, and a kick holds only for their name. A public relay does not take that
+/// address for the host's network.
+#[test]
+fn a_hamachi_friend_is_at_home_on_a_lan_relay() {
+    for lan_home in [true, false] {
+        let mut t = T::new(Config { lan_home, ..Config::default() });
+        let lan = serve(&mut t, "Lan", 2, 1, "127.0.0.1", true);
+        let p = t.chooser_at("Pia", "25.10.20.30");
+        t.quick_match(&p);
+        let g = games(&p);
+        assert_eq!(g["seat"], if lan_home { id(1) } else { 0 }, "lan_home {lan_home}");
+        assert_eq!(g["games"][0][5], lan_home as u8, "home: lan_home {lan_home}");
+        assert_eq!(seats(&lan.texts()), if lan_home { Some(vec!["Pia"]) } else { no_seats() });
+        if lan_home {
+            kick(&mut t, &lan, "Pia");
+            lan.take();
+            let s = t.chooser_at("Sis", "25.10.20.30"); // the same PC under another name
+            t.quick_match(&s);
+            assert_eq!(games(&s)["seat"], id(1), "the kick holds for Pia's name only");
+            assert_eq!(seats(&lan.texts()), Some(vec!["Sis"]));
+            assert_eq!(games(&p)["seat"], 0, "Pia stays away");
+        }
+    }
+}

@@ -1333,8 +1333,8 @@ fn on_a_lan_relay_every_game_is_at_home() {
 
 /// Two hosts who play under the same nickname: the engine names the room `HOST_<nick>_<n>` with a
 /// random n, and a host whose `serve` is refused (`taken`: the same n by chance, or an older host
-/// counting from 1) serves another n. Both games are offered, and each host hears only its own
-/// seats.
+/// counting from 1) serves another n. Both games are offered, the newer one under a numbered name
+/// ("Ann2", as a second player's name), and each host hears only its own seats.
 #[test]
 fn two_hosts_with_the_same_nickname_both_get_their_game_listed() {
     let mut t = T::new(Config::default());
@@ -1346,10 +1346,40 @@ fn two_hosts_with_the_same_nickname_both_get_their_game_listed() {
     assert_eq!(b.texts()[0], json!({"t": "serving", "room": "HOST_Ann_482913"}));
     let pia = t.chooser_at("Pia", "82.0.0.3");
     t.quick_match(&pia);
-    assert_eq!(offered(&last_offer(&pia).unwrap()), ["Ann", "Ann"]);
+    assert_eq!(offered(&last_offer(&pia).unwrap()), ["Ann2", "Ann"]);
     pick(&mut t, &pia, gid(2));
     assert_eq!(seats(&b.texts()), Some(vec!["Pia"]));
     assert!(a.texts().is_empty());
+}
+
+/// Two hosts who play under the same name (two PCs, both "SameA"): the newer game is listed as
+/// "SameA2" on the games list and as the host on the "Players in Match" list of whoever sits in
+/// it. Names compare in any case; a game keeps its name while it waits, one a game freed is given
+/// again; a kick still holds for the host's own name.
+#[test]
+fn two_hosts_with_the_same_name_are_listed_apart() {
+    let mut t = T::new(Config::default());
+    let a = open_host(&mut t, "SameA", "HOST_SameA_11", 2, true, "82.0.0.1");
+    t.tick(1_000);
+    let b = open_host(&mut t, "SameA", "HOST_SameA_22", 2, true, "82.0.0.2");
+    let p = t.chooser_at("Pia", "82.0.0.3");
+    t.quick_match(&p);
+    assert_eq!(offered(&last_offer(&p).unwrap()), ["SameA2", "SameA"], "newest first");
+    pick(&mut t, &p, gid(2));
+    let (texts, msgs) = p.split();
+    let mut list = Vec::new();
+    waiting_list(&msgs, &mut list);
+    assert_eq!(names(&list), ["SameA2"], "the host of the game she sits in");
+    assert_eq!(last_games(&texts).unwrap()["seat"], gid(2));
+    t.tick(1_000);
+    open_host(&mut t, "samea", "HOST_samea_33", 2, true, "82.0.0.4");
+    assert_eq!(offered(&last_offer(&p).unwrap()), ["samea3", "SameA2", "SameA"]);
+    t.send(&a, json!({"t": "unserve"})); // the first one stops hosting: its name is free
+    t.tick(1_000);
+    open_host(&mut t, "SameA", "HOST_SameA_44", 2, true, "82.0.0.5");
+    assert_eq!(offered(&last_offer(&p).unwrap()), ["SameA", "samea3", "SameA2"], "the others keep theirs");
+    kick(&mut t, &b, "Pia"); // SameA2 sends Pia away: no "SameA" game is offered to her for now
+    assert!(offered(&last_offer(&p).unwrap()).is_empty());
 }
 
 /// A host that stops before its match ran on its engine (Back/Esc after START) says so

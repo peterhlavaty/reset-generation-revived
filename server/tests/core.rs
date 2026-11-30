@@ -322,6 +322,42 @@ fn game_room_greets_once_everyone_is_in_and_routes_the_match() {
     assert!(a.take().is_empty(), "no echo");
 }
 
+/// A player who presses Back or whose connection drops during "Game starting" is not waited for
+/// in the room: the others are greeted as soon as they are in (not after START_WAIT_MS), and so
+/// is that player when their next Quick Match sends them into the match.
+#[test]
+fn the_room_does_not_wait_for_a_player_who_left_during_the_lock() {
+    let greeting = rg_server::gameroom::greeting();
+    for how in ["back", "drop"] {
+        let mut t = T::new(Config::default());
+        let ann = t.host_approving("Ann", 2, "82.0.0.1");
+        let pia = t.chooser_at("Pia", "82.0.0.2");
+        let rex = t.chooser_at("Rex", "82.0.0.3");
+        for c in [&pia, &rex] {
+            t.quick_match(c);
+            t.send(c, json!({"t": "pick", "id": 900000001}));
+        }
+        t.send(&ann, json!({"t": "start"}));
+        if how == "back" {
+            t.cancel(&rex);
+        } else {
+            t.disconnect(&rex);
+        }
+        t.lock_ok(&pia);
+        assert_eq!(matched(&pia.msgs()), Some(("HOST_Ann_1".into(), 2)), "{how}: Rex is still one of the match");
+        t.send(&pia, json!({"t": "leave"}));
+        t.send(&pia, json!({"t": "move", "room": "HOST_Ann_1"}));
+        assert!(pia.take().contains(&Out::Binary(greeting.clone())), "{how}: Pia is greeted at once");
+        let rex = if how == "back" { rex } else { t.chooser_at("Rex", "82.0.0.3") };
+        t.quick_match(&rex);
+        t.lock_ok(&rex);
+        assert_eq!(matched(&rex.msgs()), Some(("HOST_Ann_1".into(), 1)), "{how}");
+        t.send(&rex, json!({"t": "leave"}));
+        t.send(&rex, json!({"t": "move", "room": "HOST_Ann_1"}));
+        assert!(rex.take().contains(&Out::Binary(greeting.clone())), "{how}: Rex is greeted at once");
+    }
+}
+
 /// A 3-4 player game still waiting for players no longer holds up the others: every hosted game
 /// has its own seats, and the newest takes a player first.
 #[test]

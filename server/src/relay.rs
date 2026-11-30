@@ -184,11 +184,15 @@ pub struct Config {
     /// Connections silent for longer than this are closed (clients ping every 15 s).
     pub idle_ms: u64,
     pub log_packets: bool,
+    /// A LAN relay (the desktop game's own, `rg-relay --lan`): every game counts as each player's
+    /// own network, whatever the addresses (VPNs such as Hamachi use public address space):
+    /// seated at home by itself, listed first, a kick holds for the name only (crate::casino).
+    pub lan_home: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Config { match_size: 0, rejoin_ms: None, idle_ms: 60_000, log_packets: false }
+        Config { match_size: 0, rejoin_ms: None, idle_ms: 60_000, log_packets: false, lan_home: false }
     }
 }
 
@@ -230,6 +234,7 @@ impl Relay {
         let mut casino = Casino::new();
         casino.match_size = cfg.match_size;
         casino.rejoin_ms = cfg.rejoin_ms;
+        casino.lan_home = cfg.lan_home;
         let mut rooms = IndexMap::new();
         rooms.insert(
             LOBBY_KEY.to_string(),
@@ -709,8 +714,13 @@ impl Relay {
         client.last_seen = now;
         let (serves, room) = (client.serves.clone(), client.room.clone());
         if let Some(key) = serves {
-            if let Some(Room { bot: Bot::Game(g), .. }) = self.rooms.get(&key) {
-                g.from_server(&self.net, bytes);
+            let delivered = match self.rooms.get(&key) {
+                Some(Room { bot: Bot::Game(g), .. }) => g.from_server(&self.net, bytes),
+                _ => false,
+            };
+            if self.cfg.log_packets {
+                let drop = if delivered { "" } else { " DROPPED" };
+                self.net.log(&format!("srv {}@{} {}{}: {}", self.net.name(c), key, bytes.len(), drop, hex(bytes)));
             }
             return;
         }

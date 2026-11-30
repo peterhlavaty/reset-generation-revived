@@ -42,7 +42,7 @@
 //! match and its ways back (the relay disconnects its players). Players matched into a hosted room
 //! whose host is gone (it left during the lock) are disconnected instead: no one would start it.
 
-use crate::relay::{ClientId, Net};
+use crate::relay::{ClientId, Net, MAX_NAME};
 use crate::wire::*;
 use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
@@ -85,9 +85,12 @@ struct Hosted {
     key: String,
     /// Players it takes (not counting the host).
     players: usize,
-    /// The host's name and hero for the waiting list.
+    /// The host's name and hero for the waiting list: the name numbered like a second player's
+    /// while another waiting game shows it (two hosts who play under one name: "Ann", "Ann2").
     host: String,
     hero: Option<&'static str>,
+    /// The host's own name (their kicks hold by it).
+    nick: String,
     addr: Option<IpAddr>,
     list_id: u32,
     /// The players Quick Match gave it so far.
@@ -169,6 +172,8 @@ pub struct Casino {
     pub match_size: usize,
     /// How long a dropped player may come back (None: as long as the host serves the match).
     pub rejoin_ms: Option<u64>,
+    /// A LAN relay (crate::relay::Config::lan_home): every game is each player's home.
+    pub lan_home: bool,
     ping_seq: u8,
     next_keepalive: Option<u64>,
 }
@@ -203,6 +208,13 @@ fn same_network(a: Option<IpAddr>, b: Option<IpAddr>) -> bool {
     }
 }
 
+/// Two addresses of one home for the casino: [`same_network`], or on a LAN relay (`lan_home`)
+/// any two known addresses: whoever reaches the relay in a player's game is on that player's LAN
+/// or VPN, also from addresses that look public (Hamachi 25.0.0.0/8, Radmin VPN 26.0.0.0/8).
+fn at_home(lan_home: bool, a: Option<IpAddr>, b: Option<IpAddr>) -> bool {
+    (lan_home && a.is_some() && b.is_some()) || same_network(a, b)
+}
+
 /// The host's name from a room the engine named `HOST_<name>_<n>` (hosts before 2026-11-25 do
 /// not send their name).
 fn host_from_room(room: &str) -> String {
@@ -213,7 +225,7 @@ fn host_from_room(room: &str) -> String {
 /// Kicks are the host's (by their name, so they hold for the host's next game too); a host
 /// without a usable name has them for this game only.
 fn kick_key(h: &Hosted) -> String {
-    if h.host.is_empty() { h.key.clone() } else { h.host.to_lowercase() }
+    if h.nick.is_empty() { h.key.clone() } else { h.nick.to_lowercase() }
 }
 
 impl Casino {
@@ -405,13 +417,17 @@ impl Casino {
         let key = o.room.to_lowercase();
         self.remove_hosted(&key);
         self.next_list_id += 1;
-        let host = o.host.map_or_else(|| host_from_room(o.room), str::to_string);
+        let nick = o.host.map_or_else(|| host_from_room(o.room), str::to_string);
+        let nick: String = nick.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+        let host = self.label_for(&nick);
+        let listed = if host == nick { String::new() } else { format!(", listed as {host}") };
         self.hosted.push(Hosted {
             room: o.room.to_string(),
             key,
             players: o.players,
-            host: host.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect(),
+            host,
             hero: o.hero.and_then(|h| usize::try_from(h).ok()).and_then(|h| HEROES.get(h).copied()),
+            nick,
             addr: o.addr,
             list_id: HOST_ID_BASE + self.next_list_id,
             seated: Vec::new(),
@@ -420,8 +436,24 @@ impl Casino {
             told: None,
         });
         let when = if o.approve { "when the host says so" } else { "when full" };
-        net.log(&format!("casino: hosted game {} for {} player(s), starts {when}", o.room, o.players));
+        net.log(&format!("casino: hosted game {} for {} player(s), starts {when}{listed}", o.room, o.players));
         self.matchmake(net);
+    }
+
+    /// The name a new game shows on the players' lists: its host's, numbered like a second
+    /// player's name (`hello`) while another waiting game shows that name in any case: "Ann",
+    /// "Ann2", "Ann3". A game keeps it while it waits; one a game freed (it started, or its host
+    /// stopped) is given again.
+    fn label_for(&self, nick: &str) -> String {
+        let taken = |l: &str| self.hosted.iter().any(|h| h.host.eq_ignore_ascii_case(l));
+        let mut label = nick.to_string();
+        let mut i = 2;
+        while !nick.is_empty() && taken(&label) {
+            let suffix = i.to_string();
+            label = format!("{}{suffix}", &nick[..nick.len().min(MAX_NAME.saturating_sub(suffix.len()))]);
+            i += 1;
+        }
+        label
     }
 
     /// A choosing player picks a waiting game (by its list id). Only games that choose may: they
@@ -474,6 +506,7 @@ impl Casino {
     /// for DECLINE_MS. The player's address counts too (a stranger comes back under another name
     /// at will), unless it is the host's own network (a LAN relay, the host's family).
     pub fn host_kick(&mut self, net: &mut Net, owner: ClientId, name: &str) {
+        let lan_home = self.lan_home;
         let Some(h) = self.hosted.iter_mut().find(|h| h.owner == Some(owner)) else { return };
         let Some(i) = h.seated.iter().position(|q| net.name(q.client).eq_ignore_ascii_case(name)) else {
             h.told = None;
@@ -481,7 +514,7 @@ impl Casino {
         };
         let q = h.seated.remove(i);
         net.log(&format!("casino: the host of {} sends {} away", h.room, net.name(q.client)));
-        let addr = net.addr(q.client).filter(|&a| !same_network(h.addr, Some(a)));
+        let addr = net.addr(q.client).filter(|&a| !at_home(lan_home, h.addr, Some(a)));
         let kick = Kick { name: net.name(q.client).to_lowercase(), addr, at: net.now };
         self.kicked.entry(kick_key(h)).or_default().push(kick);
         self.queue.insert(0, q);
@@ -493,9 +526,14 @@ impl Casino {
         let (name, addr) = (net.name(c), net.addr(c));
         self.kicked.get(&kick_key(h)).is_some_and(|ks| {
             ks.iter().any(|k| {
-                net.now < k.at + DECLINE_MS && (k.name.eq_ignore_ascii_case(name) || (k.addr.is_some() && same_network(k.addr, addr)))
+                net.now < k.at + DECLINE_MS && (k.name.eq_ignore_ascii_case(name) || (k.addr.is_some() && self.home(k.addr, addr)))
             })
         })
+    }
+
+    /// Are these the same home for this relay ([`at_home`])?
+    fn home(&self, a: Option<IpAddr>, b: Option<IpAddr>) -> bool {
+        at_home(self.lan_home, a, b)
     }
 
     /// Starts a hosted game with the players seated in it. It counts as running from now on: a
@@ -592,7 +630,7 @@ impl Casino {
             open = free;
         }
         let addr = net.addr(c);
-        open.iter().copied().find(|&i| same_network(self.hosted[i].addr, addr)).or(open.first().copied())
+        open.iter().copied().find(|&i| self.home(self.hosted[i].addr, addr)).or(open.first().copied())
     }
 
     /// Seats waiting players: anyone in a game from their own network (also a player of an
@@ -620,13 +658,13 @@ impl Casino {
                 .collect();
             for (q, at) in waiting {
                 let addr = net.addr(q.client);
-                if at.is_some_and(|i| same_network(self.hosted[i].addr, addr)) || (at.is_some() && net.picks(q.client)) {
+                if at.is_some_and(|i| self.home(self.hosted[i].addr, addr)) || (at.is_some() && net.picks(q.client)) {
                     continue;
                 }
                 let home = (0..self.hosted.len()).rev().find(|&i| {
                     let h = &self.hosted[i];
                     h.seated.len() < h.players
-                        && same_network(h.addr, addr)
+                        && self.home(h.addr, addr)
                         && !self.declined(net, q.client, &h.key)
                         && !self.was_kicked(net, q.client, h)
                 });
@@ -714,7 +752,7 @@ impl Casino {
             .rev()
             .filter(|h| h.list_id == seat || (h.seated.len() < h.players && !self.was_kicked(net, c, h)))
             .collect();
-        games.sort_by_key(|h| !same_network(h.addr, addr)); // stable: newest first within
+        games.sort_by_key(|h| !self.home(h.addr, addr)); // stable: newest first within
         if let Some(p) = games.iter().position(|h| h.list_id == seat).filter(|&p| p >= GAMES_MAX) {
             let own = games.remove(p);
             games.truncate(GAMES_MAX - 1);
@@ -725,7 +763,7 @@ impl Casino {
             .take(GAMES_MAX)
             .map(|h| {
                 let hero = h.hero.and_then(|n| HEROES.iter().position(|&x| x == n)).map_or(-1, |i| i as i64);
-                json!([h.list_id, h.host, hero, h.seated.len(), h.players, same_network(h.addr, addr) as u8, h.approve as u8])
+                json!([h.list_id, h.host, hero, h.seated.len(), h.players, self.home(h.addr, addr) as u8, h.approve as u8])
             })
             .collect();
         (games, seat)
@@ -834,7 +872,11 @@ impl Casino {
             }
             return;
         }
-        net.expect_room(&room, m.size);
+        // The room greets once the players sent there now are in. One who left during the lock is
+        // still in the match (MATCHED_UP's count) but comes back later through Quick Match, into
+        // a room that greets at once; waiting for them held the others on "Game starting" for
+        // START_WAIT_MS.
+        net.expect_room(&room, group.len());
         if net.is_served(&room) {
             self.running.insert(key.clone(), room.clone());
         }
@@ -1043,6 +1085,18 @@ mod tests {
         assert!(same_network(ip("100.64.0.1"), ip("100.127.255.254")));
         assert!(!same_network(ip("127.0.0.1"), ip("100.128.0.1")));
         assert!(!same_network(ip("127.0.0.1"), ip("100.63.255.255")));
+    }
+
+    #[test]
+    fn a_lan_relay_is_one_home() {
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        // Hamachi (25.0.0.0/8) and Radmin VPN (26.0.0.0/8) are public address space
+        assert!(!at_home(false, ip("127.0.0.1"), ip("25.1.2.3")));
+        assert!(at_home(true, ip("127.0.0.1"), ip("25.1.2.3")));
+        assert!(at_home(true, ip("192.168.0.2"), ip("26.10.0.7")));
+        assert!(at_home(false, ip("81.2.3.4"), ip("81.2.3.4")));
+        assert!(!at_home(true, None, ip("25.1.2.3")), "an unknown address is no one's home");
+        assert!(!at_home(true, None, None));
     }
 
     #[test]

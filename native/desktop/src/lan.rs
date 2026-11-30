@@ -81,7 +81,8 @@ pub extern "C" fn start_relay(nick: *const c_char) -> *const c_char {
         listen: SocketAddr::from(([0, 0, 0, 0], PORT)),
         discovery: Some(if name.is_empty() { "Host".into() } else { name }),
         max_connections: 256,
-        cfg: rg_server::relay::Config::default(),
+        // whoever reaches this relay is on the host's LAN or VPN (Hamachi's 25.x addresses too)
+        cfg: rg_server::relay::Config { lan_home: true, ..Default::default() },
         quiet: true,
     };
     OWN.store(true, Ordering::SeqCst);

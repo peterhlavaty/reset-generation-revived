@@ -151,7 +151,11 @@ impl GameRoom {
 
     pub fn packet(&mut self, net: &Net, c: ClientId, bytes: &[u8]) {
         let Some(i) = self.index(c) else { return };
+        let dropped = self.players[i].frag.dropped;
         let msgs = mt_messages(&mut self.players[i].frag, bytes);
+        if self.players[i].frag.dropped != dropped {
+            net.log(&format!("room {}: {}: a message dropped (its pieces came out of order)", self.name, net.name(c)));
+        }
         let mut forward = Vec::new();
         for (ch, data) in msgs {
             if ch == CH_GAME && self.served {
@@ -214,17 +218,20 @@ impl GameRoom {
         net.send(s, out);
     }
 
-    /// Server -> player: `[u16 session id][message]`, split into MT packets.
-    pub fn from_server(&self, net: &Net, bytes: &[u8]) {
+    /// Server -> player: `[u16 session id][message]`, split into MT packets. false: no player of
+    /// this room has that session id (dropped).
+    pub fn from_server(&self, net: &Net, bytes: &[u8]) -> bool {
         if bytes.len() < 2 {
-            return;
+            return false;
         }
         let sid = u16::from_le_bytes([bytes[0], bytes[1]]);
         if let Some(p) = self.players.iter().find(|p| p.sid as u16 == sid) {
             for pkt in mt_packets(CH_GAME, &bytes[2..]) {
                 net.send(p.id, pkt);
             }
+            return true;
         }
+        false
     }
 
     /// Channel-3 session hello: `[u8 n]` n × (string key, string value), then typed extras.

@@ -17,7 +17,8 @@ use std::net::SocketAddr;
 const USAGE: &str = "usage: rg-relay [--listen ADDR:PORT] [--lan [--host-name NAME]] [--match-size N]
                 [--rejoin-secs N] [--max-connections N] [--log-packets] [--quiet] [--exit-with-parent]
   --listen ADDR:PORT   where to listen (default 0.0.0.0:8787)
-  --lan                also answer LAN discovery on UDP (same port)
+  --lan                a LAN relay: also answer LAN discovery on UDP (same port), and every
+                       game counts as each player's own network (VPN addresses too)
   --host-name NAME     the host's name in discovery answers (default Host)
   --match-size N       also form Quick Match rooms of N players without a host (they need a
                        separate game server; default 0)
@@ -77,6 +78,7 @@ fn main() {
     if lan {
         host_name.retain(|c| c.is_ascii_graphic());
         opts.discovery = Some(if host_name.is_empty() { "Host".into() } else { host_name });
+        opts.cfg.lan_home = true;
     }
     if exit_with_parent {
         std::thread::spawn(|| {

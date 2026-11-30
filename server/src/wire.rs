@@ -217,6 +217,8 @@ pub fn mt_packets(ch: u8, data: &[u8]) -> Vec<Vec<u8>> {
 pub struct MtState {
     parts: Vec<u8>,
     expect: u16,
+    /// messages thrown away because a piece came out of order (for the log)
+    pub dropped: u32,
 }
 
 /// Reassembles messages from MT packets: `(channel, payload)` for every completed message.
@@ -237,7 +239,8 @@ pub fn mt_messages(st: &mut MtState, b: &[u8]) -> Vec<(u8, Vec<u8>)> {
         let piece = &b[o..o + len];
         o += len;
         if field != 0 && field != st.expect {
-            // out of order: drop what was collected
+            // out of order: drop what was collected (and this piece)
+            st.dropped = st.dropped.wrapping_add(1);
             st.parts.clear();
             st.expect = 1;
             continue;
