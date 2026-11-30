@@ -171,9 +171,15 @@ static void on_frame(int gen, int op, const uint8_t *msg, size_t len) {
         pthread_mutex_unlock(&lock);
     } else {                                         /* binary: game packet */
         pthread_mutex_lock(&lock);
-        int ok = in_room && len <= MAX_PACKET;
+        int was_in = in_room, ok = in_room && len <= MAX_PACKET;
         pthread_mutex_unlock(&lock);
         if (ok) add_event(mk(E_DATA, 0, room, msg, (int)len));
+        else {
+            static unsigned dropped;           /* counted: a few may trail a room we left */
+            if (dropped++ % 100 == 0)
+                host_log("net: a %u-byte game packet dropped (%s; %u so far)", (unsigned)len,
+                         was_in ? "larger than MAX_PACKET" : "not in a room", dropped);
+        }
     }
 }
 
@@ -368,6 +374,7 @@ static void *worker(void *arg) {
             add_event(mk(E_LEFT_ROOM, 0, it->name, NULL, 0));
             break;
         case A_SEND:
+            if (getenv("RT_NET_DEBUG")) host_log("net: %u send %d bytes", host_time_ms(), it->len);
             if (!ws_send(2, it->data, (size_t)it->len)) on_disconnect(ws_generation);
             break;
         case A_FRIENDS: add_event(mk(E_FRIENDS, 0, NULL, NULL, 0)); break;
@@ -532,6 +539,7 @@ static int step(item *it) {     /* 1 when the action is done */
         add_event(mk(E_LEFT_ROOM, 0, it->name, NULL, 0));
         return 1;
     case A_SEND:
+        if (getenv("RT_NET_DEBUG")) host_log("net: %u send %d bytes", host_time_ms(), it->len);
         if (!ws_send(2, it->data, (size_t)it->len)) on_disconnect(ws_generation);
         return 1;
     case A_FRIENDS: add_event(mk(E_FRIENDS, 0, NULL, NULL, 0)); return 1;
@@ -633,9 +641,9 @@ void net_dispatch_events(void) {
         case E_DATA:
             if (netbuf && it->len <= netbuf_size) {
                 memcpy(netbuf, it->data, (size_t)it->len);
-                if (getenv("RT_NET_DEBUG")) host_log("net: data %d bytes for room \"%s\"", it->len, it->name);
+                if (getenv("RT_NET_DEBUG")) host_log("net: %u data %d bytes for room \"%s\"", host_time_ms(), it->len, it->name);
                 rg_ev_data(it->len, it->name);
-            }
+            } else host_log("net: a %d-byte game packet dropped (engine buffer %d)", it->len, netbuf_size);
             break;
         case E_JOIN_RETRY: add_action(mk(A_JOIN, 0, it->name, NULL, 0), 0); break;
         case E_FRIENDS: rg_ev_friend_list_empty(); break;

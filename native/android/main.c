@@ -832,16 +832,22 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
 
 static char cfg_server[200] = "auto", cfg_nick[32];
 static int cfg_players = 2;
+static int cfg_net_debug;              /* net_debug=1: RT_NET_DEBUG (an app has no environment to set it in) */
 
 static void save_config(void) {
     char path[600];
     snprintf(path, sizeof path, "%s/../revived.ini", data_dir);
     FILE *f = fopen(path, "w");
-    if (f) { fprintf(f, "server=%s\nnickname=%s\nhost_players=%d\n", cfg_server, cfg_nick, cfg_players); fclose(f); }
+    if (f) {
+        fprintf(f, "server=%s\nnickname=%s\nhost_players=%d\n%s", cfg_server, cfg_nick, cfg_players,
+                cfg_net_debug ? "net_debug=1\n" : "");
+        fclose(f);
+    }
 }
 
 static void read_config(void) {
-    /* files/../revived.ini: server=auto|online|lan|ws://host:port/ws, nickname=Name, host_players=2..4 */
+    /* files/../revived.ini: server=auto|online|lan|ws://host:port/ws, nickname=Name, host_players=2..4,
+     * net_debug=1 (network traces in the log) */
     char path[600], line[256], *server = cfg_server, *nick = cfg_nick;
     snprintf(path, sizeof path, "%s/../revived.ini", data_dir);
     FILE *f = fopen(path, "r");
@@ -850,6 +856,7 @@ static void read_config(void) {
         if (!strncmp(line, "server=", 7)) snprintf(server, sizeof cfg_server, "%s", line + 7);
         if (!strncmp(line, "nickname=", 9)) snprintf(nick, sizeof cfg_nick, "%s", line + 9);
         if (!strncmp(line, "host_players=", 13)) cfg_players = atoi(line + 13);
+        if (!strcmp(line, "net_debug=1")) { cfg_net_debug = 1; setenv("RT_NET_DEBUG", "1", 1); }
     }
     if (f) fclose(f);
     if (!nick[0]) {
@@ -946,8 +953,9 @@ void android_main(struct android_app *app) {
             tick_ms += t1 - t0;
             present_ms += mono_ms() - t1;
             if (++ticks % 1024 == 0) {
-                host_log("tick %u: engine %llu ms, audio+present %llu ms per 1024 ticks, wait screen %d", ticks,
-                         (unsigned long long)tick_ms, (unsigned long long)present_ms, rg_in_wait_screen());
+                host_log("tick %u: engine %llu ms, audio+present %llu ms per 1024 ticks, wait screen %d, "
+                         "%d ms behind the frame schedule", ticks, (unsigned long long)tick_ms,
+                         (unsigned long long)present_ms, rg_in_wait_screen(), rg_frame_lag_ms());
                 tick_ms = present_ms = 0;
             }
         }

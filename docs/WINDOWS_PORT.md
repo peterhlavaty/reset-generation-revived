@@ -21,6 +21,7 @@ the git history: `src/java/`, `native/win32/`, `tools/rgtool/src/windows.rs`).
 | Cutscenes drawn in the top-left corner and cut off at the bottom | Cutscene scripts in `intro.pak`/`story.pak` use absolute 240×320 coordinates; they are **offset to the centre** (`pakpatch.rs`). |
 | Attack cut-ins ("fight" popups) drawn against the left edge | Their frame and 240×320 surface are drawn at hard-coded positions; the recompiler **patches those two draw positions** (`PATCHES` in `recomp.rs`, `POPUP_DX`). |
 | End-of-match win/lose scenes drawn left | The scene draw `FUN_100dafa0` uses 240-wide coordinates; while it runs, the sprite/text draw `FUN_10052de0` adds an x offset (`XOFF_FUNCS` in `recomp.rs`). |
+| Battle Stats / confirm texts beside their panel, under the soft keys | The scrolling text (`FUN_1004b850`) is laid out for 240 px and shifted to the centre with its panel (`PATCHES` + `XOFF_FUNCS`). |
 | Speech boxes in cutscenes/tutorial at the left | Box centre, text and portrait x patched (`DIALOG_DX`). |
 | Block-placement ghost invisible over the right-most board columns | The engine's tile views only draw 13 viewport columns (sized for 240 px) and the centred board starts at column 4; the viewport load at `0x10086822` is widened (`VIEW_COLS_EXTRA`). |
 | Launched via `start.bat` | `ResetGeneration.exe` with an icon. |

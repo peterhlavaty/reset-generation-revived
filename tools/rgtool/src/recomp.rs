@@ -205,12 +205,23 @@ const PATCHES: &[(u64, Patch)] = &[
     // [start, this+0x64) viewport columns, 13+1 for a 240 px screen. The board is centred on 640,
     // so its columns start at viewport column 4 and the last 2-3 were never drawn. Widen it.
     (0x10086822, Patch::AddReg(8, VIEW_COLS_EXTRA)), // MOV EDX,[ECX+0x18]: viewport columns (EDX += n)
+    // Scrolling text (menu component RG_SCROLLING_TEXT: Battle Stats, "Are you sure you want to
+    // disconnect?", rankings, info pages, settings notices; its renderer's draw FUN_1004b850) lays
+    // its text out over the whole screen width (x 0x17, wraps at W-0x30, values right-aligned at
+    // W-0x19) but centres its 210 px panel (FUN_1004b720, called from it): on 640 the text runs
+    // left and right of an empty panel and under the soft keys. Lay both out for 240 px as on the
+    // phone; XOFF_FUNCS shifts the whole draw, text included, by DIALOG_DX.
+    (0x1004b8a8, Patch::SrcReg(4, 240)), // MOV [ESP+0x24],ECX (screen width): text laid out 240 wide
+    (0x1004b73e, Patch::SrcReg(4, 240)), // MOV [ESP+0x10],ECX (screen width): panel x (240-210)/2
 ];
 
 // End-of-match win/lose screens (scene draw FUN_100dafa0) draw their layers straight onto the
 // screen with 240-wide coordinates. While that function runs, rt_xoff is DX and the engine's
 // sprite/text draw (FUN_10052de0: surface, &pos, &rect, frame) adds it to pos.x (and restores it).
-const XOFF_FUNCS: &[(u64, u64)] = &[(0x100dafa0, DIALOG_DX)];
+// Font glyph draws (return address 0x100a2xxx) use rt_xoff_text instead: 0 there, as the scene's
+// text boxes centre themselves on the real width. A function marked `true` lays everything out
+// for 240 px (PATCHES above), so while it runs both offsets are exactly DX, also inside another.
+const XOFF_FUNCS: &[(u64, u64, bool)] = &[(0x100dafa0, DIALOG_DX, false), (0x1004b850, DIALOG_DX, true)];
 const XOFF_DRAW: u64 = 0x10052de0;
 
 /// Function entries that call rt_hook() (native/rt/rt.c): the host can intercept them (game
@@ -232,6 +243,7 @@ const INSN_HOOKS: &[(u64, Option<u64>)] = &[
     (0x100ca9d9, None),             // LAN host entry: mov ebp,edx (the host's random hero in EDX)
     (0x100caa30, None),             // LAN host entry: host player setup in EDI (the host's name)
     (0x10094eac, Some(0x10094eb2)), // casino member clear: mov edx,[ecx]; push 1; call [edx] (delete)
+    (0x100ed448, None),             // Battle Stats: cmp eax,ecx (end, start): Time Played after a rejoin
 ];
 
 fn apply_patches(instrs: &mut HashMap<u64, Instr>) -> R<()> {
@@ -916,13 +928,15 @@ impl<'a> FuncGen<'a> {
         if rc.hooks.contains(&e) {
             head.push(format!("    if (rt_hook(0x{e:x}u)) {{ return; }}"));
         }
-        let xoff = XOFF_FUNCS.iter().find(|(a, _)| *a == e && !rc.pure).map(|(_, dx)| *dx);
-        if let Some(dx) = xoff {
-            head.push(format!("    rt_xoff += {dx};"));
+        let xoff = XOFF_FUNCS.iter().find(|(a, _, _)| *a == e && !rc.pure).map(|&(_, dx, all)| (dx, all));
+        match xoff {
+            Some((dx, false)) => head.push(format!("    rt_xoff += {dx};")),
+            Some((dx, true)) => head.push(format!("    int xo_save = rt_xoff, xo_text_save = rt_xoff_text; rt_xoff = rt_xoff_text = {dx};")),
+            None => {}
         }
         if e == XOFF_DRAW && !rc.pure {
-            // text-box widgets (return address in 0x100a2xxx) already centre themselves on the real screen width
-            head.push("    uint32_t xo_p = LD32(cpu.r[ESP] + 8), xo = (LD32(cpu.r[ESP]) >> 12) == 0x100a2u ? 0 : (uint32_t)rt_xoff;".into());
+            // font glyph draws (return address in 0x100a2xxx) shift by rt_xoff_text (see XOFF_FUNCS)
+            head.push("    uint32_t xo_p = LD32(cpu.r[ESP] + 8), xo = (LD32(cpu.r[ESP]) >> 12) == 0x100a2u ? (uint32_t)rt_xoff_text : (uint32_t)rt_xoff;".into());
             head.push("    if (xo) ST32(xo_p, LD32(xo_p) + xo);".into());
         }
         if self.body.first().is_some_and(|&b| b != e) {
@@ -932,8 +946,10 @@ impl<'a> FuncGen<'a> {
         head.push("}".into());
         head.push(String::new());
         let mut text = head.join("\n").replace(" return;", " RT_LEAVE(); return;");
-        if let Some(dx) = xoff {
-            text = text.replace(" RT_LEAVE(); return;", &format!(" RT_LEAVE(); rt_xoff -= {dx}; return;"));
+        match xoff {
+            Some((dx, false)) => text = text.replace(" RT_LEAVE(); return;", &format!(" RT_LEAVE(); rt_xoff -= {dx}; return;")),
+            Some((_, true)) => text = text.replace(" RT_LEAVE(); return;", " RT_LEAVE(); rt_xoff = xo_save; rt_xoff_text = xo_text_save; return;"),
+            None => {}
         }
         if e == XOFF_DRAW && !rc.pure {
             text = text.replace(" RT_LEAVE(); return;", " RT_LEAVE(); if (xo) ST32(xo_p, LD32(xo_p) - xo); return;");

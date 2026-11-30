@@ -33,8 +33,9 @@ into an online host; the recompiler emits the hooks it needs:
   back);
 * instruction hooks (`INSN_HOOKS`): `rt_hook(addr)` before one instruction, registers spilled to
   `cpu.r`, optionally skipping to a later address: the `PlaceTileUIState::enter` fix
-  (`0x100b2c66`), the host's hero (`0x100ca9d9`, `EDX`) and name (`0x100caa30`, `EDI`), and the
-  member-clear skip `0x10094eac`. A site that is not an instruction of the export fails the build;
+  (`0x100b2c66`), the host's hero (`0x100ca9d9`, `EDX`) and name (`0x100caa30`, `EDI`), the
+  member-clear skip `0x10094eac` and the Battle Stats time (`0x100ed448`, see "Dropped
+  connections"). A site that is not an instruction of the export fails the build;
 * vtable slots (acceptor `setController`, server dispatch, client join) are replaced only when
   they still hold the expected original.
 
@@ -50,8 +51,11 @@ What happens:
   otherwise replays the intro after ~35 s without input. Then the engine's own hero select
   (`HeroSelectionScreen`, ctor `0x100dcff0`, the ten heroes plus Random) with a private copy of
   its vtable (`0x101888e0`) whose onSelect/onBack (slots 11/12) are host stubs: Select replaces it
-  with the LAN host screen, Back cancels. `host_hero=NAME|RANDOM` (and `host=auto`) skip the
-  select. The LAN host screen gets a hero list of `host_players` entries.
+  with the LAN host screen, Back cancels. Random there is the host's own roll (`host_random`, by
+  the engine's rule of `0x100dc7e0`): the engine rolls it with the context's generator, seeded
+  once at load from `timeGetTime`, which the browser runs on its virtual clock (the same hero on
+  every page load). `host_hero=NAME|RANDOM` (and `host=auto`) skip the select. The LAN host
+  screen gets a hero list of `host_players` entries.
 * The TCP acceptor's `setController` (vtable `0x10188b64`, slot 1) installs a fake listener.
 * The relay link (`native/rt/link.c`) runs on its own thread: it picks the relay
   (`relay_for_hosting`, see "LAN relay"), connects as `RGHost` and sends
@@ -102,6 +106,16 @@ controller (`0x100caa30`, vt+0x6c), which sends it to every client. The hooks ke
 call but take the chosen hero, and give the setup the host's nickname, so the end screens say
 "Host Wins" instead of a blank name.
 
+The host's end screen: the server controller stops running by itself once the match is decided
+(`0x1000d4c0`: phase `game+0x94` not 0 and at most one player alive; `0x100067b0`, `0x1000d550`),
+and the LAN host screen's update (`0x100ca8d0`) used to take that like Back: straight to the main
+menu, without the winner scene. `server.c` replaces that update (vtable slot `0x10187ab8`): when
+the controller stops after a match ran and the acceptor still listens, it copies the controller's
+stats (`0x10006840`, `0x10027b10`) and opens the end screen (`0x100db8c0`) in its place, as the
+single-player screen (`0x100deaa0`) does; Back/Esc and an emptied lobby still go to the main menu.
+The listener closes at the same moment as before. The host has no Battle Stats: that screen
+(`0x100ece90`) needs the online login and the casino, which a host does not have.
+
 Engine bug fix (every game, host or client): `PlaceTileUIState::enter` (`0x100b2c20`) sets the
 state's tile-layer grid (`this+0x84 = this->layer(2)`) only for players still in the game, but
 `update` (`0x100b5df0` -> `0x100b5290`) copies board snapshots into it for everyone. A player who
@@ -139,7 +153,9 @@ network (a chooser, `Client.picks`).
   `{"t":"games","on":true,"seat":ID,"games":[[ID,"host",hero,seated,seats,home,ask],...]}`
   whenever that changes: up to 20 games with a free seat (or the player's), own network first,
   then the newest, not those whose host sent the player away. `ID` is the host's list entry id
-  (900000000 + n), `seat` the player's game (0: none), `seated`/`seats` count the other players
+  (900000000 + n), `host` the host's name, numbered like a second player's name while another
+  waiting game shows it ("Ann", "Ann2": also the host's entry on the "Players in Match" list),
+  `seat` the player's game (0: none), `seated`/`seats` count the other players
   (not the host), `home` 1 = the player's own network, `ask` 1 = its host starts it.
   `{"t":"games","on":false}` once the player no longer waits.
 * `native/rt/lobby.c` draws it over the engine's frame (`rg_lobby_compose`, after
@@ -171,7 +187,9 @@ network (a chooser, `Client.picks`).
   activity instead).
 * The relay ignores picks beyond 4 at once, then more than one per 500 ms. The player's own game
   is always in the list, even past the 20th entry. On a LAN relay 100.64.0.0/10 (Tailscale)
-  counts as a local network too (Hamachi's 25.0.0.0/8 does not: it is public address space).
+  counts as a local network too, and since `Config::lan_home` (the desktop game's own relay,
+  `rg-relay --lan`) every game counts as each player's own network, whatever the addresses:
+  VPNs such as Hamachi (25.0.0.0/8) or Radmin VPN (26.0.0.0/8) use public address space.
 * A game starts only with all its seats taken (no starting with fewer players). Older games are
   seated as before (never in a game whose host sent them away); older hosts' games start when
   full. `cargo x lan-test N` waits for "host: N of N player(s) seated" and presses Enter in the
@@ -281,6 +299,11 @@ the seat instead (`native/rt/server.c`):
   only a host) replaces the client's join handler (vtable `0x10188d18` slot 0x58, `0x100e16a0`)
   with a stub in `native/rt/server.c`: for a key and seat the game already has, the old objects
   are put back.
+* Battle Stats' "Time Played" is the player record's end minus start (`+0x13c`, `+0x138`, ms on
+  the engine clock `0x100edc60`, which starts with the process). The battle state carries each
+  record's elapsed time and its loader sets start = now - elapsed (`0x100273b2`): in a game
+  restarted to come back that is before its clock began, and the screen's unsigned compare
+  (`0x100ed448`) showed 0:00. A hook there compares the elapsed time instead (every game).
 * Relay `hello`: names are unique per server, so a restarted client used to become `Player22`
   while its old connection was still open (a crash or a frozen PC leaves a half-open TCP
   connection that only the 60 s idle timer closes). A connection with the same name that has
@@ -344,8 +367,9 @@ when coming back to the casino after a match).
 **Room greeting.** The engine only starts talking in a room after the room's server has
 spoken. Plain rooms: the relay sends each joiner one frame (`05 00 01 20 4e 00 00`).
 Matchmade rooms get a `GameRoom` bot that greets like the casino bot (channel 2 `00` +
-keep-alive) once all matched players are present (max 10 s), because the engine's
-handshake packets are lost on players who have not joined yet.
+keep-alive) once all players sent there are present (max 10 s), because the engine's
+handshake packets are lost on players who have not joined yet. A player who left during the
+lock is not waited for (they come back later through Quick Match and are greeted at once).
 
 ## The engine's wire format (reconstructed)
 
@@ -398,7 +422,8 @@ the games' fallback; `GET /status` for counters).
 
 ```bash
 cargo run -p rg-server --release -- --listen 0.0.0.0:8787    # a server of your own
-                                 # --log-packets hex-dumps traffic; --match-size N also forms QM_n
+                                 # --log-packets hex-dumps traffic (pkt: from players, srv: from
+                                 # a hosting game; DROPPED: no such player); --match-size N also forms QM_n
                                  # rooms (for rgtest --server); --rejoin-secs N limits going back
 cargo test -p rg-server
 cargo x deploy           # build for Linux (static musl) and install it on the public server:

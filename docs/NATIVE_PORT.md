@@ -111,11 +111,15 @@ window and [tinyaudio](https://crates.io/crates/tinyaudio) sound:
 
 * The engine runs on the main thread at its own 32 fps pace; the 640×360 frame is shown scaled
   with the aspect ratio kept (the window can be resized). Keys are sent as Java AWT codes
-  (arrows, Enter, Esc/Backspace, Ctrl, Space, letters, digits). The in-match message is the
-  engine's phone-style text box ("abc"): it takes letters and Space from the typed characters
-  (`rg_key_char`), but AWT's digit codes 48-57 are its keypad keys (engine key ids 0x16-0x1f,
-  `0x100012c0`) and type no digits; numpad codes did not help either (tried 2026-11-26). The
-  original host sent the same codes.
+  (arrows, Enter, Esc, Backspace (8: Back like Esc, and delete in text fields), Delete, Ctrl,
+  Space, letters, digits). The in-match message is the engine's PC text field ("abc",
+  `0x100e2e20`): it inserts the character joined to a press (AWT's keyTyped, `rg_key_char`) on
+  any key the engine has a code for, so it types what the keyboard layout gives (Slovak/Czech:
+  digits with Shift or on the numpad). Punctuation and the numpad, which have no engine key,
+  type through `rg_key_text` (a tap of AWT's VK_COMMA, engine key id 0x11, which nothing binds).
+  The engine's font is ASCII: the hosts type accented Latin letters as their plain letters
+  (`plain`: š → s), and drop other characters. Every key event gets its own timestamp: the
+  engine joins a character to the first queued press of the same time (`0x10001c60`).
 * Sound: the engine's 8 kHz mono mix goes into a queue (~100 ms) that the audio thread resamples
   to 44.1 kHz stereo.
 * Next to the program: `data/` (the game data, pre-patched for 640×360 by
@@ -164,7 +168,8 @@ online play included (Quick Match, hosting with F5 or the HOST touch button), ex
   builds); the page fetches it into the file system under `/game`. Files the engine writes
   (settings, saved games, achievements) go to `localStorage` (`rg:<path>`, base64) and are put
   back at the next start.
-* **Input and sound.** Keyboard (arrows, Enter, Esc/Backspace, Ctrl, Space, letters); on touch
+* **Input and sound.** Keyboard (arrows, Enter, Esc, Backspace, Ctrl, Space, letters, digits;
+  punctuation and the numpad type into the in-match message, as on the desktop); on touch
   screens on-screen buttons (`data-key` elements) laid out like Android's: d-pad, ROTATE / OK
   (Ctrl), DROP (`data-hold="700"`: a tap holds Ctrl 700 ms by itself), SELECT, BACK, HOST;
   `?touch=1` shows them without a touch screen. Web Audio plays the 8 kHz mix in short
@@ -219,6 +224,12 @@ phone and open it (allow "install unknown apps" for the file manager), or
   engine's built-in `WIN_LOSE_TEST` screen (the debug "View" animation), sprites, labels and
   "ABUSED BY" text centred; a real match end was not reached. The debug screen is opened with
   `RG_DEBUG_WINLOSE=<tick>` (`engine.c`): after the main menu is up, DOWN x3 + RETURN on "View".
+* **Scrolling text centring.** The menu component `RG_SCROLLING_TEXT` (Battle Stats, rankings,
+  "Are you sure you want to disconnect?", info pages, settings notices; draw `FUN_1004b850`) lays
+  its text out over the whole screen width but centres its 210 px panel (`FUN_1004b720`), so on
+  640 the text ran beside an empty panel and under the soft keys. Both screen-width loads
+  (`0x1004b8a8`, `0x1004b73e`) are patched to 240 and the function is in `XOFF_FUNCS` with text
+  shifted too (`rt_xoff_text`): the phone layout, centred under the 240 px header.
 * **Ghost / highlight clipped on the right.** The board's tile views (the block-placement ghost,
   highlight layers; `FUN_100867c0`) draw only the viewport columns `[start, grid+0x18+1)`; `grid+0x18`
   is 13 (sized for 240 px). On 640 the centred board starts at viewport column 4, so tile columns 10-11
@@ -234,7 +245,9 @@ phone and open it (allow "install unknown apps" for the file manager), or
 * Audio: AAudio, the engine's 8 kHz mono mix resampled to the device rate.
 * Pause/resume freezes the engine clock so its 32 fps limiter does not race on resume.
 * Online: `files/revived.ini` in the app's internal storage holds `server=` and `nickname=`
-  (written on first launch with the build's default server and a random name).
+  (written on first launch with the build's default server and a random name); `net_debug=1`
+  there turns on `RT_NET_DEBUG` (an app has no environment to set it in). Every 1024 ticks the
+  log shows the engine's time per tick and how far it runs behind its 32 fps frame schedule.
 
 ## Testing
 
@@ -274,7 +287,8 @@ frame 602 on (the widescreen speech boxes), as it should.
 Debug build (`cargo x build-native-test --calltrace`): crashes print the last 48 function
 entries and the guest call stack; `cargo x build-native-test --trace a,b` logs entries of chosen
 functions; `RT_LIVE_TRIGGER=addr:N` logs the N function entries after `addr`;
-`RT_NET_DEBUG=1` logs incoming packets.
+`RT_NET_DEBUG=1` logs the game packets with their time (joiner: `net: <ms> send|data`; host:
+`host: <ms> ->|<- player N` with the message's first 128 bytes in hex).
 
 ## Known limits
 

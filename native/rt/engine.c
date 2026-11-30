@@ -16,8 +16,6 @@ static uint32_t fb, sndbuf, sndbuf_h, netbuf, netbuf_h;
 static uint32_t x_tick, x_key_down, x_key_up, x_key_typed, x_sound, x_wait, x_volume;
 static uint32_t typed_ms;      /* when the last press reached the engine; 0: it did not */
 static int typed_key;          /* that press's key code */
-static uint32_t press_ms;      /* the last press the engine got, and whether it has no character */
-static int press_bare;
 static uint16_t key_chr[256];  /* the character each held key typed: its release carries it, as AWT's did */
 #define SNDBUF_SIZE 4096
 #define NETBUF_SIZE 2048
@@ -173,19 +171,21 @@ void rg_key(int down, int keycode) {
 }
 
 void rg_engine_key(int down, int keycode) {
+    /* The engine reads a key event's time only to join a typed character to its press: 0x10001c60
+     * takes the first queued press of that time, whatever character it already has (0x10001730
+     * drops the time). Keys handed over in one frame shared a millisecond and the second
+     * character replaced the first, so every key event gets a time of its own. */
+    static uint32_t last_t;
     uint32_t t = rt_now_ms();
+    if ((int32_t)(t - last_t) <= 0) t = last_t + 1;
+    last_t = t;
     uint32_t chr = (keycode == 10 || keycode == 27 || keycode == 32) ? (uint32_t)keycode : 0xffffu;
     uint32_t loc = keycode == 17 ? 2 : 1;
     if (keycode >= 0 && keycode < 256) {
         if (down) {
-            /* the engine would join this press's character to an earlier press of the same
-             * millisecond that has none: this one types nothing then */
-            int clash = press_bare && press_ms == t;
             key_chr[keycode] = 0;
-            typed_ms = clash ? 0 : t;
+            typed_ms = t;
             typed_key = keycode;
-            press_ms = t;
-            press_bare = 1;
         }
         else if (key_chr[keycode]) { chr = key_chr[keycode]; key_chr[keycode] = 0; }
     }
@@ -200,8 +200,18 @@ void rg_key_char(int ch) {
     if (!typed_ms || ch <= 0 || ch > 0xff) return;
     if (typed_key >= 0 && typed_key < 256) key_chr[typed_key] = (uint16_t)ch;
     call(x_key_typed, 4, env, listener_obj, typed_ms, (uint32_t)ch);
-    press_bare = 0;
     typed_ms = 0;                        /* one character per press */
+}
+
+/* A character from a key the engine has no code for (punctuation, the numpad): a tap of AWT's
+ * VK_COMMA (0x2c, engine key id 0x11 in 0x100012c0), which no action binds and the key settings
+ * cannot bind (0x10051c20), with the character joined to its press. Only the text field's key
+ * handler (0x100e2e20) acts on it: it inserts the character of any press that has one. */
+void rg_key_text(int ch) {
+    if (ch < 0x20 || ch > 0x7e) return;
+    rg_key(1, 0x2c);
+    rg_key_char(ch);
+    rg_key(0, 0x2c);
 }
 
 void rg_audio(uint8_t *buf, int len) {
@@ -216,6 +226,14 @@ void rg_audio(uint8_t *buf, int len) {
 
 void rg_set_volume(int v) { call(x_volume, 3, env, engine_obj, (uint32_t)v); }
 int rg_in_wait_screen(void) { return (int)(call(x_wait, 2, env, engine_obj) & 0xff); }
+/* The frame timer is 0x101b8284 (the tick's limiter 0x100eddc0): +8 the time of the next frame,
+ * +0xc a clock whose +4 is its start (0x100edc60: timeGetTime() - start). While the engine is
+ * behind, it neither draws nor sleeps, and a hosting engine's game time runs slower than real
+ * time. Only reads guest memory. */
+int rg_frame_lag_ms(void) {
+    uint32_t t = LD32(0x101b8284), clock = t ? LD32(t + 0xc) : 0;
+    return clock ? (int)(rt_now_ms() - LD32(clock + 4) - LD32(t + 8)) : 0;
+}
 
 /* ------------------------------------------------------------------ online events -> engine */
 void rg_ev_simple(const char *name) {

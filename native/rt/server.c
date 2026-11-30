@@ -347,7 +347,11 @@ static void to_player(sess_t *s, const uint8_t *data, uint32_t len) {
     buf[0] = (uint8_t)s->pid;
     buf[1] = (uint8_t)(s->pid >> 8);
     memcpy(buf + 2, data, len);
-    ws_send(2, buf, (size_t)len + 2);
+    /* The engine counts it as sent either way, and a lost message leaves that player waiting for
+     * it: link.c ends a link whose send failed (EV_CLOSED holds the seats, the players come back
+     * with the whole battle state); this says whose message it was. */
+    if (!ws_send(2, buf, (size_t)len + 2))
+        host_log("host: %u bytes for player %d not sent (relay link %s)", len, s->pid, ws_up ? "failed" : "down");
     free(buf);
 }
 
@@ -613,6 +617,16 @@ static void c_close(int arg) {
     if (s) { host_log("host: the engine closes the connection of player %d", s->pid); s->closed = 1; }
     rt_ret(0, 0);
 }
+/* RT_NET_DEBUG: a game message with the time and its first bytes (one zlib stream: inflate
+ * offline; its u32 header is id, flag, kind, sender, N, recipients[N], ... turn) */
+static void dbg_msg(const char *dir, int pid, const uint8_t *p, uint32_t len) {
+    if (!getenv("RT_NET_DEBUG")) return;
+    char hex[2 * 128 + 1];
+    uint32_t n = len < 128 ? len : 128;
+    for (uint32_t i = 0; i < n; i++) snprintf(hex + 2 * i, 3, "%02x", p[i]);
+    hex[2 * n] = 0;
+    host_log("host: %u %s player %d: %u bytes %s%s", host_time_ms(), dir, pid, len, hex, n < len ? "..." : "");
+}
 static void c_send(int arg) {
     (void)arg;
     sess_t *s = sess_of(cpu.r[ECX]);
@@ -620,7 +634,7 @@ static void c_send(int arg) {
     /* not to a closed session (its relay pid may belong to a player who has come back since), nor
      * to one whose player is away (see track_seats) */
     if (s && !s->closed && !s->away && ch == CH_GAME && len <= 1u << 20) {
-        if (getenv("RT_NET_DEBUG")) host_log("host: -> player %d: %u bytes", s->pid, len);
+        dbg_msg("->", s->pid, M + ptr, len);
         to_player(s, M + ptr, len);
         /* handshake state 4 sends the battle state, then gives up registering a key it has */
         if (s->heir_of) { uint32_t ent = pending_entry(s); if (ent && LD32(ent + 4) == 4) take_over(s); }
@@ -644,7 +658,7 @@ static void c_recv(int arg) {
     uint32_t os = msg + 0xc + 8;                                    /* ostream part: write(buf, len) */
     tcall(LD32(LD32(os)), os, 2, buf, (uint32_t)e->len, 0);
     rt_heap_free(buf);
-    if (getenv("RT_NET_DEBUG")) host_log("host: <- player %d: %d bytes", s->pid, e->len);
+    dbg_msg("<-", s->pid, e->data, (uint32_t)e->len);
     free(e);
     rt_ret(msg, 2);
 }
@@ -735,6 +749,21 @@ static int hook_member_clear(void) {
     uint32_t ctx = LD32(0x101b828c);
     return ctx && cpu.r[ECX] == LD32(ctx + 0xe4);
 }
+/* Battle Stats (0x100ed2e0), before `cmp eax,ecx; jbe` at 0x100ed448: EAX and ECX are the local
+ * player's record end and start (+0x13c, +0x138: ms on the engine clock 0x100edc60, which starts
+ * with the process). A player back in a running match after a restart has the record from the
+ * battle state, whose loader sets start = now - elapsed (0x100273b2): before this process's clock
+ * began, a negative start, and the unsigned compare showed "Time Played 0:00". Compare the
+ * elapsed time itself (ECX 0); a record that starts after the clock is left as it is. */
+static int hook_time_played(void) {
+    uint32_t end = cpu.r[EAX], start = cpu.r[ECX];
+    if (end && end <= start && (int32_t)(end - start) > 0) {
+        host_log("rt: Time Played: the record began before this process (%u s)", (end - start) / 1000u);
+        cpu.r[EAX] = end - start;
+        cpu.r[ECX] = 0;
+    }
+    return 0;
+}
 
 /* ------------------------------------------------------------------ the host's hero and name */
 /* LAN host entry (0x100ca920): at 0x100ca9d9 (mov ebp,edx) EDX is the host's random hero, rolled
@@ -753,6 +782,45 @@ static int hook_host_name(void) {
     tcall(0x100f10b0, cpu.r[EDI], 1, host_name, 0, 0);               /* std::string assign */
     load_regs(r);
     return 0;
+}
+
+/* ------------------------------------------------------------------ the host's end screen */
+/* The LAN host screen's update (vtable 0x10187aac slot 3, 0x100ca8d0) polls the acceptor (slot 2),
+ * runs the server controller (slot 5, 0x1000ddf0) and goes back to the main menu (its slot 6, a
+ * pop) once the controller stops running (slot 7: byte +0x28 clear) or the acceptor stops
+ * listening (+0x18). The controller stops by itself when the match is decided (0x1000d4c0, slot
+ * 24: game phase +0x94 not 0 and at most one player alive; 0x100067b0: phase 8; 0x1000d550: a
+ * player's key released), after it has sent the result to the players: so the joiners got their
+ * end screens and the host the main menu. The single-player screen (0x100deaa0) and the online
+ * client's (0x100ec8b0) open the end screen instead (0x100db8c0, ctx and a copy of the
+ * controller's stats). This update does the same once a match ran (phase not 0) and hosting was
+ * not stopped (Back/Esc); the host screen's exit deletes the controller and the acceptor as before
+ * (l_close), and who leaves mid-match is reported as before (c_alive). */
+static uint32_t end_stats;               /* the last match's stats (a guest object, reused) */
+static void host_screen_update(int arg) {
+    (void)arg;
+    uint32_t self = cpu.r[ECX], ctrl = LD32(self + 0x14), acc = LD32(self + 0x18);
+    if (!ctrl || !acc) { rt_ret(0, 0); return; }
+    tcall(LD32(LD32(acc) + 8), acc, 0, 0, 0, 0);                    /* acceptor: poll */
+    tcall(LD32(LD32(ctrl) + 0x14), ctrl, 0, 0, 0, 0);               /* controller: update */
+    int running = (uint8_t)tcall(LD32(LD32(ctrl) + 0x1c), ctrl, 0, 0, 0, 0);
+    int listening = LD8(acc + 0x18) != 0;
+    if (running && listening) { rt_ret(0, 0); return; }
+    uint32_t game = LD32(ctrl + 0x14);
+    if (!running && listening && game && LD32(game + 0x94) != 0) {
+        if (!end_stats) {
+            end_stats = eng_new(0x18);
+            tcall(0x100273d0, end_stats, 0, 0, 0, 0);               /* stats constructor */
+        }
+        tcall(0x10027b10, end_stats, 1, tcall(0x10006840, ctrl, 0, 0, 0, 0), 0, 0);   /* copy: the controller goes */
+        uint32_t end = eng_new(0x5c);
+        tcall(0x100db8c0, end, 2, LD32(self + 0x10), end_stats, 0); /* end screen (ctx, stats) */
+        host_log("host: the match is over; end screen");
+        tcall(LD32(LD32(self) + 0x1c), self, 1, end, 0, 0);       /* replaceTop, as single player does */
+    } else {
+        tcall(LD32(LD32(self) + 0x18), self, 0, 0, 0, 0);         /* back to the main menu */
+    }
+    rt_ret(0, 0);
 }
 
 /* ------------------------------------------------------------------ hosting */
@@ -834,6 +902,16 @@ static void hs_on_select(int arg) {
     uint32_t self = cpu.r[ECX];
     if (!hs_done) {
         hs_done = 1;
+        /* Random (-2) is the host's own roll: the engine rolls it with the context's generator
+         * (ctx+0xe0), seeded once at load from timeGetTime (0x10009012), which in the browser runs
+         * on the virtual clock: the same hero on every page load. Rolled by the engine's rule
+         * (0x100dc7f7: one of 9 while byte [+0x34]+9 is set, else of 10), flagged at +0xb1 as the
+         * engine does (the Random voice); 0x100dc7e0 then only names the hero. */
+        if (!test_mode && (int32_t)LD32(self + 0x68) == -2) {
+            uint32_t n = LD8(LD32(self + 0x34) + 9) ? 9u : 10u;
+            ST32(self + 0x68, (uint32_t)(host_random() % n));
+            ST8(self + 0xb1, 1);
+        }
         tcall(0x100dc7e0, self, 0, 0, 0, 0);                       /* resolves Random; no pop */
         int hero = (int)LD32(self + 0x68);
         host_hero = (hero >= 0 && hero <= 9) ? (uint32_t)hero : 0xffffffffu;
@@ -1074,8 +1152,27 @@ const uint32_t *rg_server_compose(const uint32_t *fb, int w, int h) {
         draw_start_panel(buf, w, h);
         return buf;
     }
-    if (st == 3) {                                                  /* status line at the top */
-        const char *s = rg_host_status();
+    if (st == 3) {
+        /* nobody sat down yet: the engine's LAN host screen draws nothing of its own, so the frame
+         * is whatever it last drew (the main menu, a piece of an empty arena). Cover it with the
+         * start panel's box; the status line stays at the top. The frame behind it is dimmed:
+         * it is a leftover, not the game. */
+        rt_shade_rect(buf, w, h, 0, 0, w, h, 140);
+        int u = h / 90 < 2 ? 2 : h / 90, sc = u >= 4 ? u / 2 : 1;
+        int bw = w - 4 * u < 120 * u ? w - 4 * u : 120 * u, bh = 34 * u;
+        if (bh > h - 2 * u) bh = h - 2 * u;
+        int x = (w - bw) / 2, y = (h - bh) / 2;
+        char line[96];
+        rt_draw_panel(buf, w, h, x, y, bw, bh);
+        rt_draw_text_centred(buf, w, h, y + 4 * u, sc + 1, "YOUR GAME", gold);
+        if (!ws_up && no_relay) snprintf(line, sizeof line, "CANNOT HOST: NO SERVER");
+        else if (!ws_up) snprintf(line, sizeof line, "CONNECTING TO THE SERVER...");
+        else if (!served) snprintf(line, sizeof line, "OFFERING THE GAME...");
+        else snprintf(line, sizeof line, "WAITING FOR PLAYERS: %d OF %d", remote_connected() + 1, remote_players + 1);
+        rt_draw_text_centred(buf, w, h, y + 14 * u, sc, line, white);
+        rt_draw_text_centred(buf, w, h, y + bh - 9 * u, 1, "THE OTHERS CHOOSE QUICK MATCH, THEN YOUR GAME", pale);
+        rt_draw_text_centred(buf, w, h, y + bh - 4 * u - 2, 1, test_mode ? "" : "BACK/ESC: STOP HOSTING", pale);
+        const char *s = rg_host_status();                           /* status line at the top */
         rt_shade_rect(buf, w, h, 0, 0, w, 11, 80);
         rt_draw_text_centred(buf, w, h, 2, 1, s, white);
         return buf;
@@ -1108,6 +1205,7 @@ void rg_server_init(void) {
     /* engine fixes, every instance */
     rt_hook_add(0x100b2c66, hook_place_tile);
     rt_hook_add(0x10094eac, hook_member_clear);
+    rt_hook_add(0x100ed448, hook_time_played);
     if (LD32(0x10188d70) == 0x100e16a0) ST32(0x10188d70, rt_stub_register("client.join", client_join, 0));
     else host_log("host: engine differs; going back into a match is not safe");
     /* hosting */
@@ -1135,6 +1233,9 @@ void rg_server_init(void) {
     ST32(conn_vt + 0x7c, rt_stub_register("conn.recv", c_recv, 0));
     if (LD32(0x10188b68) == 0x100df500) ST32(0x10188b68, rt_stub_register("acceptor.setController", acc_set_controller, 0));
     else host_log("host: acceptor vtable differs; hosting will not work");
+    end_stats = 0;                       /* a new engine: a new guest heap */
+    if (LD32(0x10187ab8) == 0x100ca8d0) ST32(0x10187ab8, rt_stub_register("lanHostScreen.update", host_screen_update, 0));
+    else host_log("host: LAN host screen differs; the host gets no end screen");
     hs_vt = rt_heap_alloc(13 * 4);
     memcpy(M + hs_vt, M + 0x101888e0, 13 * 4);
     ST32(hs_vt + 11 * 4, rt_stub_register("hostHeroSelect.onSelect", hs_on_select, 0));
@@ -1292,6 +1393,14 @@ void rg_server_pump(void) {
             }
             if (kept) host_log("host: %d player(s) keep their seats until they are back", kept);
             free(e);
-        } else free(e);
+        } else {
+            if (e->kind == EV_DATA) {          /* an away player's packets are expected: counted */
+                static unsigned dropped;
+                if (dropped++ % 100 == 0)
+                    host_log("host: %d bytes from relay session %d dropped (%s; %u so far)", e->len, e->pid,
+                             s ? "player away" : "no such player", dropped);
+            }
+            free(e);
+        }
     }
 }

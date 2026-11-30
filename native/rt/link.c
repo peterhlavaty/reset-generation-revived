@@ -124,6 +124,11 @@ static sock_t tcp_connect(const char *host, int port, int timeout_ms) {
 static int send_all(sock_t s, const uint8_t *p, size_t n) {
     while (n) {
         int k = (int)send(s, (const char *)p, (int)n, 0);
+#ifdef _WIN32
+        if (k < 0 && WSAGetLastError() == WSAEINTR) continue;
+#else
+        if (k < 0 && errno == EINTR) continue;      /* a signal, not the connection */
+#endif
         if (k <= 0) return 0;
         p += k;
         n -= (size_t)k;
@@ -434,6 +439,15 @@ static int send_frame(rt_link *l, int opcode, const void *data, size_t len) {
     memcpy(buf, hdr, h);
     for (size_t i = 0; i < len; i++) buf[h + i] = ((const uint8_t *)data)[i] ^ mask[i & 3];
     int ok = !l->closed && raw_send(l, buf, h + len);
+    if (!ok && !l->closed) {
+        /* Part of the frame (or of a TLS record, which tls_flush would send again from its start)
+         * may be out: nothing after it would be read right, and a caller that ignores the result
+         * would lose the message silently. End the link: its reader sees that (net.c and server.c
+         * handle a lost relay connection), and nothing more goes out on the broken stream. */
+        if (opcode != 8) host_log("link: sending a %u-byte frame failed; closing the connection", (unsigned)len);
+        l->closed = 1;
+        shutdown(l->s, SHUT_RDWR);
+    }
     free(buf);
     return ok;
 }
@@ -446,21 +460,37 @@ int link_send(rt_link *l, int opcode, const void *data, size_t len) {
     return ok;
 }
 
+/* One whole message (op 1 text, 2 binary; NUL-terminated in buf), or 0 once the link is over. A
+ * message may come in fragments (FIN clear, then continuation frames, op 0), with control frames
+ * between them: the relay sends none today, but a proxy may re-frame. */
 int link_read(rt_link *l, uint8_t *buf, size_t cap, size_t *len) {
+    size_t have = 0;                 /* the message so far */
+    int first = 0;                   /* and its opcode (0: no fragmented message open) */
     for (;;) {
-        uint8_t h[2], mask[4] = {0};
+        uint8_t h[2], mask[4] = {0}, ctl[126];
         if (!raw_recv(l, h, 2)) return 0;
-        int op = h[0] & 15;
+        int op = h[0] & 15, fin = h[0] & 0x80, control = op >= 8;
         uint64_t n = h[1] & 127;
         if (n == 126) { uint8_t e[2]; if (!raw_recv(l, e, 2)) return 0; n = (uint64_t)e[0] << 8 | e[1]; }
         else if (n == 127) { uint8_t e[8]; if (!raw_recv(l, e, 8)) return 0; n = 0; for (int i = 0; i < 8; i++) n = n << 8 | e[i]; }
         if ((h[1] & 0x80) && !raw_recv(l, mask, 4)) return 0;
-        if (n + 1 > cap) return 0;
-        if (!raw_recv(l, buf, (size_t)n)) return 0;
-        for (uint64_t i = 0; i < n && (h[1] & 0x80); i++) buf[i] ^= mask[i & 3];
-        buf[n] = 0;
+        /* control frames: at most 125 bytes, never fragmented (RFC 6455); have < cap here */
+        if (control ? n > 125 || !fin : n >= cap - have) return 0;
+        if (!control && (op == 0) != (first != 0)) return 0;   /* a continuation of nothing, or a new message inside one */
+        uint8_t *p = control ? ctl : buf + have;
+        if (!raw_recv(l, p, (size_t)n)) return 0;
+        for (uint64_t i = 0; i < n && (h[1] & 0x80); i++) p[i] ^= mask[i & 3];
         if (op == 8) return 0;
-        if (op == 9) { link_send(l, 10, buf, (size_t)n); continue; }
+        if (op == 9) { link_send(l, 10, ctl, (size_t)n); continue; }
+        if (control) continue;                                  /* pong */
+        if (op) first = op;
+        have += (size_t)n;
+        if (!fin) continue;
+        buf[have] = 0;
+        op = first;
+        n = have;
+        first = 0;
+        have = 0;
         if (op == 1 || op == 2) { *len = (size_t)n; return op; }
     }
 }

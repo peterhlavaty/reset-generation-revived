@@ -16,16 +16,22 @@ int rg_init(const char *dll_path, const char *game_dir, int width, int height, c
 int rg_tick(void);
 /* Framebuffer: width*height pixels, 0x00RRGGBB. */
 const uint32_t *rg_pixels(void);
-/* Java AWT key codes: 37..40 arrows, 10 Enter, 27 Escape, 17 Ctrl, 32 Space. */
+/* Java AWT key codes: 37..40 arrows, 10 Enter, 27 Escape, 8 Backspace (Back, and delete in the
+ * engine's text fields), 127 Delete, 17 Ctrl, 32 Space, 48..57 digits, 65..90 letters. */
 void rg_key(int down, int keycode);
 /* The character the key just pressed typed (call right after its rg_key(1, ...)), as AWT's keyTyped
  * gave it to the Java host: the engine's text fields (the in-match message) read text only from
  * it. Dropped when that press did not reach the engine (the host picker or the game list took it). */
 void rg_key_char(int ch);
+/* A character (0x20..0x7e) typed on a key that has no engine key code (punctuation, the numpad):
+ * a press and release of its own that only the engine's text fields act on. */
+void rg_key_text(int ch);
 /* Pulls engine audio: 8 kHz mono signed 16-bit. len in bytes (even). */
 void rg_audio(uint8_t *buf, int len);
 void rg_set_volume(int volume);   /* 0..100 */
 int rg_in_wait_screen(void);
+/* ms the engine runs behind its 32 fps frame schedule (< 0: ahead); for logs */
+int rg_frame_lag_ms(void);
 /* Deterministic clock for tests: time advances only through Sleep() and rg_advance_ms(). */
 void rg_use_virtual_clock(int on);
 void rg_advance_ms(uint32_t ms);

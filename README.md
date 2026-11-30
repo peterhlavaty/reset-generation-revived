@@ -62,6 +62,7 @@ start over).
 | Drop the block | hold Ctrl | **DROP** above it (or hold ROTATE / OK) | hold A |
 | Select (the choice shown at the bottom left) | Enter | **SELECT** (Android: ▬), top left | Start or X |
 | Back (the choice at the bottom right), skip the intro | Esc or Backspace | **BACK** (Android: ✕), top right; in the app also the phone's Back | B |
+| Message the others (online match) | Esc, then *Message*: type (Backspace deletes, accents become plain letters), Down to *Send*, Enter | — | — |
 | Host a multiplayer game (main menu) | F5 (on Macs and many laptops fn + F5) | **HOST** | — |
 | Full screen | F11 or Alt+Enter on Windows; elsewhere maximize the window | — | — |
 

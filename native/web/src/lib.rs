@@ -28,6 +28,7 @@ extern "C" {
     fn rg_pixels() -> *const u32;
     fn rg_key(down: c_int, keycode: c_int);
     fn rg_key_char(ch: c_int);
+    fn rg_key_text(ch: c_int);
     fn rg_audio(buf: *mut u8, len: c_int);
     fn rg_use_virtual_clock(on: c_int);
     fn rg_advance_ms(ms: u32);
@@ -239,7 +240,11 @@ fn awt(code: &str) -> Option<c_int> {
         "ArrowRight" => 39,
         "ArrowDown" => 40,
         "Enter" | "NumpadEnter" => 10,
-        "Escape" | "Backspace" => 27,
+        "Escape" => 27,
+        // AWT's own codes: the engine binds Backspace to Back like Esc, and its text fields
+        // delete with Backspace and Delete
+        "Backspace" => 8,
+        "Delete" => 127,
         "ControlLeft" | "ControlRight" => 17,
         "Space" => 32,
         "F5" => 116, // host a game (native/rt/server.c), not "reload"
@@ -274,6 +279,39 @@ fn key(down: bool, code: c_int) -> bool {
     })
 }
 
+/// The engine's font has printable ASCII only: an accented Latin letter (Slovak, Czech, German
+/// keyboards) is typed as its plain letter; any other character it cannot show is dropped.
+/// (The same table is in native/desktop/src/main.rs.)
+fn plain(c: char) -> Option<u8> {
+    const LETTERS: [(&str, u8); 14] = [
+        ("áäàâą", b'a'), ("čćç", b'c'), ("ď", b'd'), ("éěëèêę", b'e'), ("íîï", b'i'), ("ĺľł", b'l'), ("ňńñ", b'n'),
+        ("óôöőòõ", b'o'), ("ŕř", b'r'), ("šśß", b's'), ("ť", b't'), ("úůüűùû", b'u'), ("ýÿ", b'y'), ("žźż", b'z'),
+    ];
+    if (' '..='~').contains(&c) {
+        return Some(c as u8);
+    }
+    let lower = c.to_lowercase().next()?;
+    let &(_, p) = LETTERS.iter().find(|l| l.0.contains(lower))?;
+    Some(if c.is_uppercase() { p.to_ascii_uppercase() } else { p })
+}
+
+/// The character a key typed (KeyboardEvent.key: one character, else a key name like "Shift"),
+/// as the engine can show it (plain).
+fn typed_char(key: &str) -> Option<u8> {
+    let mut cs = key.chars();
+    match (cs.next(), cs.next()) {
+        (Some(c), None) => plain(c),
+        _ => None,
+    }
+}
+
+/// A character typed on a key the engine has no code for (rg_key_text), once the game runs.
+fn text(c: u8) {
+    if GAME_STATE.with(|g| g.borrow().is_some()) {
+        unsafe { rg_key_text(c as c_int) };
+    }
+}
+
 fn release_all() {
     let held = GAME_STATE.with(|g| g.borrow().as_ref().map(|g| g.held.clone()).unwrap_or_default());
     for k in held {
@@ -292,9 +330,17 @@ fn input(doc: &web_sys::Document) -> Result<(), JsValue> {
                 e.prevent_default();
                 if !e.repeat() && key(down, code) && down {
                     // the typed character, for the engine's text fields (the in-match message)
-                    let k = e.key();
-                    if let [c @ 0x20..=0x7e] = k.as_bytes() {
-                        unsafe { rg_key_char(*c as c_int) };
+                    if let Some(c) = typed_char(&e.key()) {
+                        unsafe { rg_key_char(c as c_int) };
+                    }
+                }
+            } else if let Some(c) = typed_char(&e.key()) {
+                // punctuation, the numpad: no engine key, only the character, for the text fields
+                // (Ctrl+key stays the browser's)
+                if down && !e.ctrl_key() {
+                    e.prevent_default();
+                    if !e.repeat() {
+                        text(c);
                     }
                 }
             }

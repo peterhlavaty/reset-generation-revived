@@ -7,6 +7,7 @@
 
 rt_cpu cpu;
 int rt_xoff;   /* extra x added to every sprite draw while a recompiler "layout shift" function runs */
+int rt_xoff_text;   /* the same for font glyph draws (only functions that lay their text out for 240 px) */
 #ifdef RT_CALLTRACE
 uint32_t rt_calltrace[256];
 unsigned rt_calltrace_pos;

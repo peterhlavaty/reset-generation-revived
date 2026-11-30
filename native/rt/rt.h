@@ -115,7 +115,7 @@ extern const unsigned rt_func_count;
 void rt_call(uint32_t addr);                               /* indirect call/jump target */
 void rt_trace_ret(uint32_t func, uint32_t eax);          /* return value of a traced function */
 void rt_trace(uint32_t func);                              /* recomp.py --trace */
-extern int rt_xoff;
+extern int rt_xoff, rt_xoff_text;
 /* recomp.rs hooks (DEFAULT_HOOKS / --hook at a function entry, INSN_HOOKS before an instruction).
  * Handlers see the registers in cpu.r. A nonzero return skips the rest: at an entry the handler
  * has done the function's work (EAX set, ESP past the return address and arguments); at an

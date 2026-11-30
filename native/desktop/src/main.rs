@@ -24,6 +24,7 @@ extern "C" {
     fn rg_pixels() -> *const u32;
     fn rg_key(down: c_int, keycode: c_int);
     fn rg_key_char(ch: c_int);
+    fn rg_key_text(ch: c_int);
     fn rg_audio(buf: *mut u8, len: c_int);
     fn rg_host_configure(players: c_int, hero: c_int);
     fn rg_host_start(players: c_int, hero: c_int) -> c_int;
@@ -184,7 +185,11 @@ fn awt(k: Key) -> Option<c_int> {
         Key::Right => 39,
         Key::Down => 40,
         Key::Enter | Key::NumPadEnter => 10,
-        Key::Escape | Key::Backspace => 27,
+        Key::Escape => 27,
+        // AWT's own codes: the engine binds Backspace to Back like Esc (key ids 8 and 0x15), and
+        // its text fields delete with Backspace and Delete (0x100e2cb0)
+        Key::Backspace => 8,
+        Key::Delete => 127,
         Key::LeftCtrl | Key::RightCtrl => 17,
         Key::Space => 32,
         Key::F5 => 116,
@@ -228,6 +233,7 @@ fn parse_keys(spec: &str) -> Vec<(u128, c_int)> {
 struct Typed {
     frame: u64,
     /// key presses (auto-repeats too) in the order they came: frame, key, the character it typed
+    /// (Key::Unknown with a character: one that no reported press typed)
     presses: VecDeque<(u64, Key, Option<u32>)>,
 }
 
@@ -244,12 +250,45 @@ impl Typed {
         self.presses.iter().position(|p| p.1 == k)
     }
 
-    /// The press of `k` is handed to the engine: the character it typed, if the engine can show
-    /// it (printable ASCII, the engine's font).
+    /// The press of `k` is handed to the engine: the character it typed, as the engine can show
+    /// it (plain).
     fn take(&mut self, k: Key) -> Option<u32> {
         let i = self.order(k)?;
-        self.presses.remove(i)?.2.filter(|c| (0x20..0x7f).contains(c))
+        Self::shown(self.presses.remove(i)?.2)
     }
+
+    /// A character no reported press typed (the key left of Z on ISO keyboards, which minifb does
+    /// not know), once the presses of its batch had their turn: they are reported two frames
+    /// after their window messages.
+    fn take_loose(&mut self) -> Option<u32> {
+        let f = self.frame;
+        while let Some(i) = self.presses.iter().position(|p| p.1 == Key::Unknown && p.2.is_some() && f >= p.0 + 2) {
+            if let Some(ch) = Self::shown(self.presses.remove(i)?.2) {
+                return Some(ch);
+            }
+        }
+        None
+    }
+
+    fn shown(ch: Option<u32>) -> Option<u32> {
+        char::from_u32(ch?).and_then(plain).map(u32::from)
+    }
+}
+
+/// The engine's font has printable ASCII only: an accented Latin letter (Slovak, Czech, German
+/// keyboards) is typed as its plain letter; any other character it cannot show is dropped.
+/// (The same table is in native/web/src/lib.rs.)
+fn plain(c: char) -> Option<u8> {
+    const LETTERS: [(&str, u8); 14] = [
+        ("áäàâą", b'a'), ("čćç", b'c'), ("ď", b'd'), ("éěëèêę", b'e'), ("íîï", b'i'), ("ĺľł", b'l'), ("ňńñ", b'n'),
+        ("óôöőòõ", b'o'), ("ŕř", b'r'), ("šśß", b's'), ("ť", b't'), ("úůüűùû", b'u'), ("ýÿ", b'y'), ("žźż", b'z'),
+    ];
+    if (' '..='~').contains(&c) {
+        return Some(c as u8);
+    }
+    let lower = c.to_lowercase().next()?;
+    let &(_, p) = LETTERS.iter().find(|l| l.0.contains(lower))?;
+    Some(if c.is_uppercase() { p.to_ascii_uppercase() } else { p })
 }
 
 /// minifb's input callback; it runs inside the window's update, on the main loop's thread.
@@ -277,13 +316,26 @@ impl InputCallback for Typing {
         let f = t.frame;
         if let Some(p) = t.presses.iter_mut().find(|p| p.0 == f && p.2.is_none() && types(p.1)) {
             p.2 = Some(ch);
+        } else {
+            // no press minifb reports typed it (the key left of Z on ISO keyboards)
+            t.presses.push_back((f, Key::Unknown, Some(ch)));
         }
     }
 }
 
-/// Keys that type a character and reach the engine: letters, digits, Space.
+/// Keys that type a character: letters, digits and Space reach the engine with their key code and
+/// the character (rg_key_char); punctuation and the numpad have no engine key and send only the
+/// character (rg_key_text).
 fn types(k: Key) -> bool {
+    use Key::*;
     awt(k).is_some_and(|c| c == 32 || (48..=57).contains(&c) || (65..=90).contains(&c))
+        || matches!(
+            k,
+            Apostrophe | Backquote | Backslash | Comma | Equal | LeftBracket | Minus | Period | RightBracket
+                | Semicolon | Slash | NumPad0 | NumPad1 | NumPad2 | NumPad3 | NumPad4 | NumPad5 | NumPad6
+                | NumPad7 | NumPad8 | NumPad9 | NumPadDot | NumPadSlash | NumPadAsterisk | NumPadMinus
+                | NumPadPlus | Unknown
+        )
 }
 
 /// host=auto (a test aid): hosts by itself once the main menu is up, and again after each match it
@@ -512,7 +564,18 @@ fn main() {
                 if let Some(ch) = ch {
                     unsafe { rg_key_char(ch as c_int) };
                 }
+            } else {
+                // punctuation, the numpad: no engine key, only the character, for the text fields
+                let ch = typed.borrow_mut().take(k);
+                if let Some(ch) = ch {
+                    unsafe { rg_key_text(ch as c_int) };
+                }
             }
+        }
+        loop {
+            let ch = typed.borrow_mut().take_loose();
+            let Some(ch) = ch else { break };
+            unsafe { rg_key_text(ch as c_int) };
         }
         for k in win.get_keys_released() {
             if let Some(c) = awt(k) {
