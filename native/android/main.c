@@ -6,7 +6,9 @@
  * - The engine draws 640x360 (data pre-patched for that size at build time). The window buffer
  *   is 2x that height at the screen's aspect ratio; the game is scaled 2x into the middle and
  *   the touch controls live in the side bars, so they never cover the playfield.
- * - Input: on-screen d-pad + Action/Select/Back, hardware keyboards and gamepads, Back key.
+ * - Input: on-screen d-pad + Action/Select/Back, hardware keyboards and gamepads, Back key. The
+ *   engine's text fields (the in-match message) type what keys type and bring up the soft
+ *   keyboard (JNI: KeyCharacterMap, InputMethodManager).
  * - Audio: AAudio stream fed from the engine's 8 kHz mono mixer.
  * - Pausing (home, screen off) freezes the engine clock so its frame limiter does not try to
  *   catch up on resume. */
@@ -19,6 +21,7 @@
 #include <android_native_app_glue.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <jni.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -88,6 +91,8 @@ typedef struct activity {
     struct android_app *app;
     int focused;                        /* this activity's own focus */
     struct activity *next;
+    JNIEnv *env;                        /* its android_main thread's, attached there (text input) */
+    int ime;                            /* the soft keyboard was asked for: a text field had the focus */
 } activity;
 
 /* The engine lock is a ticket lock (first come, first served): the owner's thread takes it
@@ -347,6 +352,11 @@ static int game_x;                       /* left edge of the game image in the b
 static int controls_visible = 1;
 static uint64_t last_pad_input;
 static int pointer_button[16];           /* which button each touch pointer holds (-1 none) */
+/* the soft keyboard over a text field (see ime_follow) */
+#define LIFT_MAX (228 * SCALE)           /* the message dialog's top edge (game row 228) at the screen's top */
+static int lift;                         /* buffer rows the image is moved up (0: no keyboard; no touch controls while > 0) */
+static int ime_tap;                      /* a tap on the game while a text field has the focus: keyboard again */
+static int send_pending;                 /* Enter in the message: Up went to Send, Enter follows after the next step */
 
 #ifdef RG_DIAG
 /* Diagnostics build: an on-screen overlay (top-left; tap it to hide/show) and logcat lines
@@ -496,7 +506,7 @@ static void mask_text(float cx, int y, int sc, const char *s, int alpha) {
 }
 
 static void build_mask(void) {
-    unsigned key = (unsigned)controls_visible | (unsigned)bw << 1;
+    unsigned key = (unsigned)(controls_visible && !lift) | (unsigned)bw << 1;
     int host_on = host_button_on();
     for (int i = 0; i < NB; i++) key = key * 31 + (unsigned)buttons[i].down;
     key = key * 31 + (unsigned)host_on;
@@ -506,7 +516,7 @@ static void build_mask(void) {
     free(mask);
     mask = (uint8_t *)calloc((size_t)bw * BH, 1);
     for (int y = 0; y < BH; y++) { mask_y0[y] = bw; mask_y1[y] = -1; }
-    if (!controls_visible) return;
+    if (!controls_visible || lift) return;
     for (int i = 0; i < NB; i++) {
         if (i == B_HOST && !host_on) continue;
         button *b = &buttons[i];
@@ -637,7 +647,11 @@ static void present(void) {
     uint32_t *px = (uint32_t *)buf.bits;
     for (int y = 0; y < BH; y++) {
         uint32_t *row = px + (size_t)y * buf.stride;
-        const uint32_t *s = last_frame + (y / SCALE) * GW;
+        if (y + lift >= BH) {                 /* behind the soft keyboard */
+            for (int x = 0; x < bw; x++) row[x] = 0xff000000u;
+            continue;
+        }
+        const uint32_t *s = last_frame + ((y + lift) / SCALE) * GW;
         uint32_t *d = row + game_x;
         for (int x = 0; x < GW; x++) {
             uint32_t c = s[x];
@@ -659,6 +673,172 @@ static void present(void) {
     dirty = again = !again;
 }
 
+/* ------------------------------------------------------------------ text input */
+/* The engine's text fields (the in-match message) take text only from the character of a key
+ * press (rg_key_char, rg_key_text). Android gives a native app key codes, not characters, and no
+ * soft keyboard of its own, so the few framework calls this needs go through JNI on the
+ * activity's android_main thread (attached in android_main): the character from the key's
+ * KeyCharacterMap, and InputMethodManager, which passes requests to the UI thread itself. Every
+ * call clears a Java exception it caused and then reports failure. */
+static int jx(JNIEnv *env) {
+    if (!(*env)->ExceptionCheck(env)) return 0;
+    (*env)->ExceptionClear(env);
+    return 1;
+}
+
+/* the activity's decor view (a local reference) or NULL */
+static jobject decor_view(JNIEnv *env, jobject act) {
+    jclass ac = (*env)->FindClass(env, "android/app/Activity");
+    jmethodID gw = ac ? (*env)->GetMethodID(env, ac, "getWindow", "()Landroid/view/Window;") : NULL;
+    jobject win = gw ? (*env)->CallObjectMethod(env, act, gw) : NULL;
+    if (jx(env) || !win) return NULL;
+    jclass wc = (*env)->FindClass(env, "android/view/Window");
+    jmethodID gd = wc ? (*env)->GetMethodID(env, wc, "getDecorView", "()Landroid/view/View;") : NULL;
+    jobject decor = gd ? (*env)->CallObjectMethod(env, win, gd) : NULL;
+    return jx(env) ? NULL : decor;
+}
+
+/* The character key event ev types (0 none, a dead key too), from its device's key map with its
+ * modifier state: Shift, Caps Lock, AltGr and the layout chosen for a hardware keyboard apply.
+ * The soft keyboard's characters and adb's `input text` come as key events of the virtual
+ * keyboard (device -1). */
+static int key_char(JNIEnv *env, const AInputEvent *ev) {
+    if (!env) return 0;
+    if ((*env)->PushLocalFrame(env, 8) < 0) { jx(env); return 0; }
+    int ch = 0;
+    jclass kc = (*env)->FindClass(env, "android/view/KeyCharacterMap");
+    jmethodID load = kc ? (*env)->GetStaticMethodID(env, kc, "load", "(I)Landroid/view/KeyCharacterMap;") : NULL;
+    jmethodID get = load ? (*env)->GetMethodID(env, kc, "get", "(II)I") : NULL;
+    if (get) {
+        jobject map = (*env)->CallStaticObjectMethod(env, kc, load, (jint)AInputEvent_getDeviceId(ev));
+        if (jx(env)) map = (*env)->CallStaticObjectMethod(env, kc, load, (jint)-1);   /* device gone: the virtual one */
+        if (map && !jx(env)) {
+            ch = (*env)->CallIntMethod(env, map, get, (jint)AKeyEvent_getKeyCode(ev), (jint)AKeyEvent_getMetaState(ev));
+            if (jx(env) || ch < 0) ch = 0;   /* < 0: COMBINING_ACCENT, a dead key */
+        }
+    }
+    jx(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return ch;
+}
+
+/* The engine's font has printable ASCII only: an accented Latin letter (Slovak, Czech, German
+ * layouts) types its plain letter, as on the desktop (plain() in native/desktop/src/main.rs);
+ * any other character it cannot show is 0. */
+static int plain_char(int c) {
+    static const struct { uint16_t c; char p; } acc[] = {
+        {0xe1, 'a'}, {0xe4, 'a'}, {0xe0, 'a'}, {0xe2, 'a'}, {0x105, 'a'}, {0x10d, 'c'}, {0x107, 'c'}, {0xe7, 'c'},
+        {0x10f, 'd'}, {0xe9, 'e'}, {0x11b, 'e'}, {0xeb, 'e'}, {0xe8, 'e'}, {0xea, 'e'}, {0x119, 'e'},
+        {0xed, 'i'}, {0xee, 'i'}, {0xef, 'i'}, {0x13a, 'l'}, {0x13e, 'l'}, {0x142, 'l'},
+        {0x148, 'n'}, {0x144, 'n'}, {0xf1, 'n'}, {0xf3, 'o'}, {0xf4, 'o'}, {0xf6, 'o'}, {0x151, 'o'},
+        {0xf2, 'o'}, {0xf5, 'o'}, {0x155, 'r'}, {0x159, 'r'}, {0x161, 's'}, {0x15b, 's'}, {0xdf, 's'},
+        {0x165, 't'}, {0xfa, 'u'}, {0x16f, 'u'}, {0xfc, 'u'}, {0x171, 'u'}, {0xf9, 'u'}, {0xfb, 'u'},
+        {0xfd, 'y'}, {0xff, 'y'}, {0x17e, 'z'}, {0x17a, 'z'}, {0x17c, 'z'},
+    };
+    if (c >= 0x20 && c <= 0x7e) return c;
+    int lo = c;                               /* an upper-case letter's lower case */
+    if (c >= 0xc0 && c <= 0xde && c != 0xd7) lo = c + 0x20;
+    else if (c == 0x178) lo = 0xff;
+    else if (c == 0x1e9e) lo = 0xdf;
+    else if ((c >= 0x139 && c <= 0x148) || (c >= 0x179 && c <= 0x17e)) lo = c + (c & 1);
+    else if (c >= 0x100 && c <= 0x177) lo = c | 1;
+    for (size_t i = 0; i < sizeof acc / sizeof acc[0]; i++)
+        if (acc[i].c == lo) return lo != c ? acc[i].p - 32 : acc[i].p;
+    return 0;
+}
+
+/* Asks for the soft keyboard (show 1) or sends it away (0). The view it is asked for must be
+ * the one the input method serves: the decor view, as NativeActivity's own content view cannot
+ * take the focus (which is why ANativeActivity_showSoftInput does nothing). Flags 0: an explicit
+ * request, which the keyboard honours in landscape (its full-screen mode) too. 1 = accepted. */
+static int ime_request(activity *a, int show) {
+    JNIEnv *env = a->env;
+    if (!env) return 0;
+    if ((*env)->PushLocalFrame(env, 16) < 0) { jx(env); return 0; }
+    jboolean ok = JNI_FALSE;
+    jobject act = a->app->activity->clazz;
+    jobject decor = decor_view(env, act);
+    jclass cc = decor ? (*env)->FindClass(env, "android/content/Context") : NULL;
+    jmethodID gs = cc ? (*env)->GetMethodID(env, cc, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;") : NULL;
+    jstring name = gs ? (*env)->NewStringUTF(env, "input_method") : NULL;
+    jobject imm = name ? (*env)->CallObjectMethod(env, act, gs, name) : NULL;
+    jclass ic = imm && !jx(env) ? (*env)->FindClass(env, "android/view/inputmethod/InputMethodManager") : NULL;
+    if (ic && show) {
+        jmethodID m = (*env)->GetMethodID(env, ic, "showSoftInput", "(Landroid/view/View;I)Z");
+        if (m) ok = (*env)->CallBooleanMethod(env, imm, m, decor, 0);
+    } else if (ic) {
+        jclass vc = (*env)->FindClass(env, "android/view/View");
+        jmethodID gt = vc ? (*env)->GetMethodID(env, vc, "getWindowToken", "()Landroid/os/IBinder;") : NULL;
+        jobject token = gt ? (*env)->CallObjectMethod(env, decor, gt) : NULL;
+        jmethodID m = token && !jx(env) ? (*env)->GetMethodID(env, ic, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z") : NULL;
+        if (m) ok = (*env)->CallBooleanMethod(env, imm, m, token, 0);
+    }
+    if (jx(env)) ok = JNI_FALSE;
+    (*env)->PopLocalFrame(env, NULL);
+    return ok == JNI_TRUE;
+}
+
+/* How many rows at the bottom of the window (its pixels) the soft keyboard covers, -1 on failure;
+ * *h the window's height. The window is never resized for the keyboard (full screen,
+ * edge-to-edge), but its visible display frame leaves the keyboard (and the navigation bar) out. */
+static int ime_cover(activity *a, int *h) {
+    JNIEnv *env = a->env;
+    if (!env) return -1;
+    if ((*env)->PushLocalFrame(env, 8) < 0) { jx(env); return -1; }
+    int cover = -1;
+    jobject decor = decor_view(env, a->app->activity->clazz);
+    jclass vc = decor ? (*env)->FindClass(env, "android/view/View") : NULL;
+    jclass rc = vc ? (*env)->FindClass(env, "android/graphics/Rect") : NULL;
+    jmethodID init = rc ? (*env)->GetMethodID(env, rc, "<init>", "()V") : NULL;
+    jmethodID frame = init ? (*env)->GetMethodID(env, vc, "getWindowVisibleDisplayFrame", "(Landroid/graphics/Rect;)V") : NULL;
+    jmethodID height = frame ? (*env)->GetMethodID(env, vc, "getHeight", "()I") : NULL;
+    jfieldID bottom = height ? (*env)->GetFieldID(env, rc, "bottom", "I") : NULL;
+    jobject r = bottom ? (*env)->NewObject(env, rc, init) : NULL;
+    if (r) {
+        (*env)->CallVoidMethod(env, decor, frame, r);
+        int wh = jx(env) ? 0 : (*env)->CallIntMethod(env, decor, height);
+        if (!jx(env) && wh > 0) {
+            int c = wh - (*env)->GetIntField(env, r, bottom);
+            *h = wh;
+            cover = c < 0 ? 0 : c > wh ? wh : c;
+        }
+    }
+    jx(env);
+    (*env)->PopLocalFrame(env, NULL);
+    return cover;
+}
+
+/* The soft keyboard follows the engine's text fields: asked for when one gets the focus, sent
+ * away when none has it. While it is up the image moves up by the rows it covers (lift, at most
+ * until the message dialog's top reaches the screen's), so the field stays in sight above it,
+ * and the touch controls are off. A field that keeps the focus after the player closed the
+ * keyboard (Back) gets it again with a tap on the game. Engine lock held, after an engine step. */
+static void ime_follow(activity *a) {
+    int tf = rg_text_field() != 0;
+    if (tf != a->ime || (tf && ime_tap)) {
+        int ok = ime_request(a, tf);
+        host_log("ime: %s the soft keyboard (%s)", tf ? "show" : "hide", ok ? "accepted" : "not accepted");
+        a->ime = tf;
+    }
+    ime_tap = 0;
+    static uint64_t polled;
+    uint64_t now = mono_ms();
+    if ((!tf && !lift) || now - polled < 100) return;
+    polled = now;
+    int h = 0, c = ime_cover(a, &h);
+    /* over 15 % of the window: the keyboard (the navigation bar alone covers less) */
+    int l = c > 0 && c * 100 > h * 15 ? (int)((int64_t)c * BH / h) : 0;
+    if (l > LIFT_MAX) l = LIFT_MAX;
+    if (l == lift) return;
+    if (!lift) {                              /* it came up: what the touch controls hold is let go */
+        for (int i = 0; i < NB; i++) if (buttons[i].down) press(i, 0);
+        for (int i = 0; i < 16; i++) pointer_button[i] = -1;
+    }
+    if (!l || !lift) host_log("ime: keyboard %s (%d of %d rows)", l ? "up" : "down", c, h);
+    lift = l;
+    dirty = 1;
+}
+
 /* ------------------------------------------------------------------ input */
 static int map_key(int32_t code) {
     switch (code) {
@@ -674,18 +854,107 @@ static int map_key(int32_t code) {
     }
 }
 
+/* A key pressed while one of the engine's text fields has the focus types, as on the desktop:
+ * letters, digits and Space reach the engine with their AWT key code and the character they
+ * type, Del deletes before the cursor (AWT Backspace 8) and Forward Del at it (Delete 127); other
+ * keys that type a character (punctuation, the numpad, AltGr) send only that (rg_key_text).
+ * The rest (d-pad, Enter, Back, gamepad buttons) act as always. 0: not a typing key. */
+static int text_key(int32_t code) {
+    if (code >= AKEYCODE_A && code <= AKEYCODE_Z) return 'A' + (code - AKEYCODE_A);
+    if (code >= AKEYCODE_0 && code <= AKEYCODE_9) return '0' + (code - AKEYCODE_0);
+    if (code == AKEYCODE_SPACE) return 32;
+    if (code == AKEYCODE_DEL) return 8;
+    if (code == AKEYCODE_FORWARD_DEL) return 127;
+    return 0;
+}
+
+#define NHELD 512
+static int held[NHELD];                  /* per Android key code: the AWT key its press holds (-1: a tap already released) */
+
+/* The engine holds a key press back for one step when no character came with it (0x10001be0
+ * waits for its keyTyped), but not the release: a release sent in the same step reaches the
+ * engine first, and the key then stays down for it (in a text field the editor repeats a held
+ * Backspace, 0x100e2f20, until the text is gone). A soft keyboard sends a key's press and release
+ * at the same moment, so a release waits until two engine steps have run since its press. */
+#define NLATE 32
+static struct { int key; unsigned due; } late[NLATE];   /* releases waiting for their engine step */
+static int nlate;
+static unsigned steps;                   /* engine steps run (rg_tick) */
+static unsigned press_step[256];         /* per AWT key: the step its last press went in */
+
+static void key_down(int k) {
+    rg_key(1, k);
+    press_step[k & 255] = steps;
+}
+
+static void key_up(int k) {
+    unsigned due = press_step[k & 255] + 2;
+    if ((int)(steps - due) >= 0) { rg_key(0, k); return; }
+    if (nlate == NLATE) {                /* full (cannot happen with two hands): the oldest goes now */
+        rg_key(0, late[0].key);
+        memmove(late, late + 1, sizeof late[0] * --nlate);
+    }
+    late[nlate].key = k;
+    late[nlate++].due = due;
+}
+
+/* after each engine step: the releases whose time has come, in their order */
+static void late_keys(void) {
+    steps++;
+    int n = 0;
+    for (int i = 0; i < nlate; i++) {
+        if ((int)(steps - late[i].due) >= 0) rg_key(0, late[i].key);
+        else late[n++] = late[i];
+    }
+    nlate = n;
+}
+
 /* engine lock held (see android_main) */
 static int32_t on_input(struct android_app *app, AInputEvent *ev) {
-    if ((activity *)app->userData != owner) return 0;   /* another activity drives the engine */
+    activity *a = (activity *)app->userData;
+    if (a != owner) return 0;            /* another activity drives the engine */
     int type = AInputEvent_getType(ev);
     if (type == AINPUT_EVENT_TYPE_KEY) {
-        int k = map_key(AKeyEvent_getKeyCode(ev));
+        int code = AKeyEvent_getKeyCode(ev), action = AKeyEvent_getAction(ev);
+        if (code <= 0 || code >= NHELD) return 0;
+        if (action == AKEY_EVENT_ACTION_UP) {     /* releases what its press pressed, whatever has the focus now */
+            int k = held[code];
+            held[code] = 0;
+            if (k > 0) key_up(k);
+            return k || map_key(code);
+        }
+        if (action != AKEY_EVENT_ACTION_DOWN) return map_key(code) != 0;
+        if (AKeyEvent_getRepeatCount(ev) > 0) return held[code] || map_key(code);
+        int typing = booted ? rg_text_field() : 0;
+        int soft = AInputEvent_getDeviceId(ev) == -1 || (AKeyEvent_getFlags(ev) & AKEY_EVENT_FLAG_SOFT_KEYBOARD);
+        int k = typing ? text_key(code) : 0, ch = 0;
+        if (typing && (code == AKEYCODE_ENTER || code == AKEYCODE_NUMPAD_ENTER)) {
+            if (typing == 2) {           /* the message dialog takes Enter only on Send: Up goes there */
+                key_down(K_UP);
+                key_up(K_UP);
+                send_pending = 1;        /* and Enter follows after the next engine step */
+                held[code] = -1;
+                return 1;
+            }
+            k = K_ENTER;
+        } else if (typing && !k && !map_key(code)) {
+            ch = plain_char(key_char(a->env, ev));
+            if (!ch) return 0;           /* types nothing the engine can show: the system's */
+            rg_key_text(ch);
+            held[code] = -1;
+            return 1;
+        } else if (k && k != 8 && k != 127) {
+            ch = plain_char(key_char(a->env, ev));
+        }
+        if (!k) k = map_key(code);
         if (!k) return 0;
-        int action = AKeyEvent_getAction(ev);
-        if (AKeyEvent_getRepeatCount(ev) > 0) return 1;
-        if (booted && (action == AKEY_EVENT_ACTION_DOWN || action == AKEY_EVENT_ACTION_UP))
-            rg_key(action == AKEY_EVENT_ACTION_DOWN, k);
-        if (AKeyEvent_getKeyCode(ev) != AKEYCODE_BACK) { controls_visible = 0; last_pad_input = mono_ms(); }
+        if (booted) {
+            key_down(k);
+            if (ch) rg_key_char(ch);     /* right after its press: the engine joins the two by their time */
+            held[code] = k;
+        }
+        /* a soft keyboard's keys are typing, not a gamepad: the touch controls stay */
+        if (code != AKEYCODE_BACK && !(typing && soft)) { controls_visible = 0; last_pad_input = mono_ms(); }
         return 1;
     }
     if (type == AINPUT_EVENT_TYPE_MOTION) {
@@ -702,12 +971,17 @@ static int32_t on_input(struct android_app *app, AInputEvent *ev) {
             return 1;
         }
         if (!window) return 0;
+        if (lift) return 1;                     /* the soft keyboard is up: no touch controls (let go when it came up) */
         controls_visible = 1;
         int action = AMotionEvent_getAction(ev);
         int masked = action & AMOTION_EVENT_ACTION_MASK;
         int idx = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
         int ww = ANativeWindow_getWidth(window), wh = ANativeWindow_getHeight(window);
         size_t n = AMotionEvent_getPointerCount(ev);
+        if (masked == AMOTION_EVENT_ACTION_DOWN && booted) {   /* a tap on the game in a text field: the keyboard again */
+            float x = AMotionEvent_getX(ev, 0) * bw / ww, y = AMotionEvent_getY(ev, 0) * BH / wh;
+            if (hit(x, y) < 0 && hit_softkeys(x, y) < 0 && rg_text_field()) ime_tap = 1;
+        }
 #ifdef RG_DIAG
         {
             float dx = AMotionEvent_getX(ev, 0) * bw / ww, dy = AMotionEvent_getY(ev, 0) * BH / wh;
@@ -799,7 +1073,7 @@ static void leave(activity *a) {
 /* engine lock held (see android_main) */
 static void on_cmd(struct android_app *app, int32_t cmd) {
     activity *a = (activity *)app->userData;
-    if (cmd == APP_CMD_GAINED_FOCUS) a->focused = 1;
+    if (cmd == APP_CMD_GAINED_FOCUS) { a->focused = 1; a->ime = 0; }   /* back: a focused text field gets its keyboard again */
     if (cmd == APP_CMD_LOST_FOCUS || cmd == APP_CMD_PAUSE) a->focused = 0;
     if (a != owner && (cmd == APP_CMD_GAINED_FOCUS || (cmd == APP_CMD_INIT_WINDOW && !window))) adopt(a);
     if (a != owner) return;              /* the engine is another activity's */
@@ -893,6 +1167,10 @@ void android_main(struct android_app *app) {
     app->onAppCmd = on_cmd;
     app->onInputEvent = on_input;
     ANativeActivity_setWindowFlags(app->activity, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
+    /* JNI for text input (key characters, the soft keyboard): attached for the thread's lifetime,
+     * detached before android_main returns (ART aborts on a thread that exits attached) */
+    JavaVM *vm = app->activity->vm;
+    if ((*vm)->AttachCurrentThread(vm, &self.env, NULL) != JNI_OK) self.env = NULL;
     engine_lock();
     self.next = acts;
     acts = &self;
@@ -917,6 +1195,7 @@ void android_main(struct android_app *app) {
             if (app->destroyRequested) {
                 leave(&self);            /* exits the process if this was its last activity */
                 engine_unlock();
+                if (self.env) (*vm)->DetachCurrentThread(vm);
                 return;
             }
             busy = wants_frames(&self);
@@ -938,6 +1217,12 @@ void android_main(struct android_app *app) {
             uint64_t t0 = mono_ms();
             if (drop_pending && t0 >= drop_release_at) drop_release();
             if (!rg_tick()) { quitting = 1; ANativeActivity_finish(app->activity); }
+            late_keys();
+            if (send_pending) {          /* Enter in the message: Up went in a step earlier, so the engine sees it first */
+                send_pending = 0;
+                key_down(K_ENTER);
+                key_up(K_ENTER);
+            }
             if (rg_host_players() != cfg_players) { cfg_players = rg_host_players(); save_config(); }
             uint64_t t1 = mono_ms();
 #ifdef RG_DIAG
@@ -946,6 +1231,7 @@ void android_main(struct android_app *app) {
             diag_second(t1);
 #endif
             audio_pump();
+            ime_follow(&self);
             if (!controls_visible && mono_ms() - last_pad_input > 30000) controls_visible = 1;
             present();
             static unsigned ticks;

@@ -32,6 +32,10 @@ void rg_set_volume(int volume);   /* 0..100 */
 int rg_in_wait_screen(void);
 /* ms the engine runs behind its 32 fps frame schedule (< 0: ahead); for logs */
 int rg_frame_lag_ms(void);
+/* 1 while one of the engine's text fields has the focus and takes typed keys, 2 when it is the
+ * in-match message's (its dialog takes Enter only on Send, which Up reaches from the text);
+ * 0 otherwise. Only reads guest memory: for a host's soft keyboard and its typing keys. */
+int rg_text_field(void);
 /* Deterministic clock for tests: time advances only through Sleep() and rg_advance_ms(). */
 void rg_use_virtual_clock(int on);
 void rg_advance_ms(uint32_t ms);
@@ -48,7 +52,7 @@ void rg_net_configure(const char *server_url, const char *nickname);
  * player-count picker drawn over the game (rg_pixels), then the engine's hero select. */
 void rg_host_configure(int players, int hero);  /* picker default 2..4; hero 0..9, -1 random, -2 choose (default) */
 void rg_host_request(void);
-int rg_host_can_start(void);        /* 1 = the main menu is up and nothing is hosted (F5, HOST button, host=auto) */
+int rg_host_can_start(void);        /* 1 = the main menu is up, nothing is hosted and no host Battle Stats are up (F5, HOST button, host=auto) */
 int rg_host_user_stopped(void);     /* 1 = the player ended the last hosting before its match (Back/Esc) */
 int rg_host_state(void);            /* 0 idle, 1 picker, 2 hero select, 3 waiting for players, 4 match running */
 const char *rg_host_status(void);   /* one line for a title bar ("" before the first host) */

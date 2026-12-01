@@ -235,6 +235,30 @@ int rg_frame_lag_ms(void) {
     return clock ? (int)(rt_now_ms() - LD32(clock + 4) - LD32(t + 8)) : 0;
 }
 
+/* Whether a listener with vtable vt is registered with the engine's input device at ctx + dev
+ * (ctx 0x101b828c, FUN_100021f0; +0x20 the actions, +0x24 the raw keys). Its listeners are a list
+ * at +4 {head, tail, count} of nodes {prev, next, data} (0x10104a40 appends); what is added or
+ * removed while the device dispatches waits in its pending lists until the dispatch ends, so
+ * between engine steps the list is current. Only reads guest memory. */
+static int input_listener(uint32_t dev, uint32_t vt) {
+    uint32_t ctx = LD32(0x101b828c), d = ctx ? LD32(ctx + dev) : 0;
+    uint32_t n = d ? LD32(d + 4) : 0;
+    for (int i = 0; n && i < 256; n = LD32(n + 4), i++) {
+        uint32_t l = LD32(n + 8);
+        if (l && LD32(l) == vt) return 1;
+    }
+    return 0;
+}
+
+/* A text field (the editor, 0x100e3030) takes raw keys only while it has the focus: focusing it
+ * (0x100e3090) registers its key listener (vtable 0x10188f3c, handler 0x100e2e20), blurring it
+ * (0x100e3100) removes it. The in-match message menu (0x100c28c0, message_menu.xml) registers its
+ * action listener (vtable 0x101870e8) while it is open (0x1008ddc0). */
+int rg_text_field(void) {
+    if (!env || !input_listener(0x24, 0x10188f3c)) return 0;
+    return input_listener(0x20, 0x101870e8) ? 2 : 1;
+}
+
 /* ------------------------------------------------------------------ online events -> engine */
 void rg_ev_simple(const char *name) {
     char exp[96];

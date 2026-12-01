@@ -55,7 +55,7 @@ ResetGeneration(.exe)  /  rgtest  /  libresetgen.so → dist/ResetGeneration-Rev
 | `jni.c` | fake `JNIEnv` (240-entry table in guest memory): strings, direct buffers, `Call*Method` → host |
 | `engine.c`, `engine.h` | boot sequence and per-frame API (`rg_init`, `rg_tick`, `rg_key`, `rg_audio`, `rg_pixels`) |
 | `net.c`, `net.h` | online play: the engine's SNAP Mobile interface on the relay (`MULTIPLAYER.md`) |
-| `link.c`, `link.h`, `tls_roots.h` | relay links: WebSocket over TCP, `wss://` by BearSSL (downloaded by rgtool); LAN discovery, the relay choice (`server=` auto, online, lan) |
+| `link.c`, `link.h`, `tls_roots.h` | relay links: WebSocket over TCP, `wss://` by BearSSL (downloaded by rgtool), sent by a writer thread per link (callers only queue; a stalled link ends after 15 s); LAN discovery, the relay choice (`server=` auto, online, lan) |
 
 The Win32/JNI behaviour is checked call by call against the original DLL with the oracle
 (`native/oracle`, `cargo x oracle`; see "Testing").
@@ -115,7 +115,9 @@ window and [tinyaudio](https://crates.io/crates/tinyaudio) sound:
   Space, letters, digits). The in-match message is the engine's PC text field ("abc",
   `0x100e2e20`): it inserts the character joined to a press (AWT's keyTyped, `rg_key_char`) on
   any key the engine has a code for, so it types what the keyboard layout gives (Slovak/Czech:
-  digits with Shift or on the numpad). Punctuation and the numpad, which have no engine key,
+  digits with Shift or on the numpad; AltGr characters such as @, which come in the window's
+  character messages like any other, while AltGr's Ctrl reaches the engine as a Ctrl press that
+  the text field ignores). Punctuation and the numpad, which have no engine key,
   type through `rg_key_text` (a tap of AWT's VK_COMMA, engine key id 0x11, which nothing binds).
   The engine's font is ASCII: the hosts type accented Latin letters as their plain letters
   (`plain`: š → s), and drop other characters. Every key event gets its own timestamp: the
@@ -168,8 +170,12 @@ online play included (Quick Match, hosting with F5 or the HOST touch button), ex
   builds); the page fetches it into the file system under `/game`. Files the engine writes
   (settings, saved games, achievements) go to `localStorage` (`rg:<path>`, base64) and are put
   back at the next start.
-* **Input and sound.** Keyboard (arrows, Enter, Esc, Backspace, Ctrl, Space, letters, digits;
-  punctuation and the numpad type into the in-match message, as on the desktop); on touch
+* **Input and sound.** Keyboard (arrows, Enter, Esc, Backspace, Delete, Ctrl, Space, letters,
+  digits; punctuation, the numpad and AltGr characters type into the in-match message, as on the
+  desktop). AltGr (Ctrl+Alt on Windows, the `AltGraph` state elsewhere) sends only the character
+  (`rg_key_text`); Ctrl+key types nothing, Alt+key and Meta+key stay the browser's, and every
+  release goes to the engine whatever the modifiers (Windows lets AltGr's Ctrl go while Alt is
+  still down). On touch
   screens on-screen buttons (`data-key` elements) laid out like Android's: d-pad, ROTATE / OK
   (Ctrl), DROP (`data-hold="700"`: a tap holds Ctrl 700 ms by itself), SELECT, BACK, HOST;
   `?touch=1` shows them without a touch screen. Web Audio plays the 8 kHz mix in short
@@ -204,6 +210,24 @@ phone and open it (allow "install unknown apps" for the file manager), or
   like Ctrl), Select and Back (top corners). Tapping the engine's "Select"/"Back" soft-key
   labels at the bottom corners works too. Gamepads and keyboards: d-pad/stick, A = Action,
   Start/X = Select, B/Back = Back; on-screen controls hide while a pad is used.
+* **Typing** (the in-match *Message*). `rg_text_field()` (engine.c) reads from guest memory
+  whether a text field has the focus: the editor's key listener (vtable `0x10188f3c`) on the
+  raw key device, and the message menu's action listener (`0x101870e8`) for which one it is.
+  While it does, keys type as on the desktop: the character comes from the key's
+  `KeyCharacterMap` with its meta state (JNI on the android_main thread, which is attached to
+  the VM), accented letters become plain ones, Del is Backspace, Forward Del deletes at the
+  cursor; W/A/S/D and Space type instead of moving; Back stays Back. Enter in the message's
+  text sends: the dialog takes Enter only on *Send*, so Up (which wraps there) goes in one
+  engine step and Enter in the next. The soft keyboard follows the field: `InputMethodManager.
+  showSoftInput` on the decor view when it gets the focus (NativeActivity's own view cannot take
+  it, so `ANativeActivity_showSoftInput` does nothing), `hideSoftInputFromWindow` when it has
+  gone. While the keyboard is up (`getWindowVisibleDisplayFrame`) the image moves up by what
+  it covers (at most until the dialog's top reaches the screen's), the touch controls are off,
+  and a tap on the game asks for the keyboard again (after the phone's Back put it away). A
+  soft keyboard sends a key's press and release at once; the engine holds back a press that
+  comes without a character for one step but not its release, and its editor then repeats a
+  held Backspace until the text is gone, so a release goes to the engine no sooner than two
+  steps after its press.
 * **Drop button** (above Action): a tap that holds Ctrl for 700 ms by itself. The engine drops a
   piece when Ctrl has been held 500 ms (`FUN_100d4ed0` polls the key-down time), which is awkward
   on a touchscreen.
@@ -263,6 +287,21 @@ Verified (2026-11-25): the desktop game on Windows (intro, menus, an online matc
 the public server against a Windows host); the APK on an Android 17 x86_64 emulator (`cargo x
 android-run`, `android-keys`, `android-shot`): intro, menus and an online match against a
 Windows host. Linux and macOS builds come from CI and were not run here.
+
+Verified (2026-12-01): the APK on the Android 17 emulator in an online match against a Windows
+host: *Message* opens Gboard and the image moves up; Gboard taps and `adb shell input text`
+type letters, digits, Shift capitals and punctuation, one Backspace tap deletes one character,
+Del and Forward Del work through `adb shell input keyevent`; Gboard's Enter sends (the host shows
+it) and the keyboard goes away; Back puts the keyboard away and a tap on the game brings it
+back; Back, Up, Esc cancels without sending; outside the field W/D/Space and Back act as before.
+
+Verified (2026-12-01): typing in the browser, in headless Chrome driven over the DevTools
+protocol (`Input.dispatchKeyEvent`: trusted key events), in an online match against a Windows
+host on a local relay: letters, Shift capitals, digits, punctuation, the numpad, Backspace,
+Delete at the cursor, accented letters (š → s, É → E) and AltGr characters keyed as Windows sends
+them (Ctrl+Alt with the character: @ # & { } [ ] \ | < > ~; € dropped) show in the field and in
+the host's speech bubble; Ctrl+V, Ctrl+C and Alt+Q type nothing. The protocol cannot set the
+`AltGraph` state, so that path and a physical AltGr key were not tried.
 
 Verified (2026-11-25): the browser build in headless Chrome (intro, menus, settings, the
 tutorial; saves kept across page loads); every compared frame equals rgtest's bit for bit

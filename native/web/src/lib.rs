@@ -323,25 +323,48 @@ fn input(doc: &web_sys::Document) -> Result<(), JsValue> {
     let w = window();
     for (ev, down) in [("keydown", true), ("keyup", false)] {
         let f = Closure::<dyn FnMut(KeyboardEvent)>::new(move |e: KeyboardEvent| {
-            if e.alt_key() || e.meta_key() || e.target().is_some_and(|t| t.is_instance_of::<HtmlInputElement>()) {
+            let code = awt(&e.code());
+            if !down {
+                // every release, whatever the modifiers: a key held when Alt came (AltGr's Ctrl
+                // on Windows is let go while AltGr is still down) must not stay held
+                if code.is_some_and(|c| key(false, c)) {
+                    e.prevent_default();
+                }
+                return;
+            }
+            if e.meta_key() || e.target().is_some_and(|t| t.is_instance_of::<HtmlInputElement>()) {
                 return; // browser shortcuts, typing a name
             }
-            if let Some(code) = awt(&e.code()) {
-                e.prevent_default();
-                if !e.repeat() && key(down, code) && down {
-                    // the typed character, for the engine's text fields (the in-match message)
-                    if let Some(c) = typed_char(&e.key()) {
-                        unsafe { rg_key_char(c as c_int) };
-                    }
-                }
-            } else if let Some(c) = typed_char(&e.key()) {
-                // punctuation, the numpad: no engine key, only the character, for the text fields
-                // (Ctrl+key stays the browser's)
-                if down && !e.ctrl_key() {
+            // AltGr (Slovak, Czech, German, Polish… layouts: @ # & < > { } [ ] \ |): Ctrl+Alt on
+            // Windows, the AltGraph state elsewhere. Only its character, for the text fields.
+            if e.get_modifier_state("AltGraph") || (e.ctrl_key() && e.alt_key()) {
+                if let Some(c) = typed_char(&e.key()) {
                     e.prevent_default();
                     if !e.repeat() {
                         text(c);
                     }
+                }
+                return;
+            }
+            if e.alt_key() {
+                return; // browser shortcuts
+            }
+            // the typed character, for the engine's text fields (the in-match message); Ctrl+key
+            // types none
+            let ch = if e.ctrl_key() { None } else { typed_char(&e.key()) };
+            if let Some(code) = code {
+                e.prevent_default();
+                if !e.repeat() && key(true, code) {
+                    if let Some(c) = ch {
+                        unsafe { rg_key_char(c as c_int) };
+                    }
+                }
+            } else if let Some(c) = ch {
+                // punctuation, the numpad: no engine key, only the character (Ctrl+key stays the
+                // browser's)
+                e.prevent_default();
+                if !e.repeat() {
+                    text(c);
                 }
             }
         });

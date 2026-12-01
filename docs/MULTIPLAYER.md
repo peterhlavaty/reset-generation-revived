@@ -42,7 +42,8 @@ into an online host; the recompiler emits the hooks it needs:
 What happens:
 
 * **F5** (keycode 116 to `rg_key`, or `rg_host_request()`) works only on the main menu while
-  nothing is hosted and the player is not logged in online (`rg_host_can_start()`: the main menu
+  nothing is hosted, the host's Battle Stats are not up (F5 closes them) and the player is not
+  logged in online (`rg_host_can_start()`: the main menu
   is the current screen of the engine's screen stack; the Android HOST button and `host=auto` use
   it too). It opens the player-count picker (2–4,
   Left/Right or 2–4, Enter, Esc), drawn by `rg_server_compose()` over the engine's frame with a
@@ -113,8 +114,28 @@ menu, without the winner scene. `server.c` replaces that update (vtable slot `0x
 the controller stops after a match ran and the acceptor still listens, it copies the controller's
 stats (`0x10006840`, `0x10027b10`) and opens the end screen (`0x100db8c0`) in its place, as the
 single-player screen (`0x100deaa0`) does; Back/Esc and an emptied lobby still go to the main menu.
-The listener closes at the same moment as before. The host has no Battle Stats: that screen
-(`0x100ece90`) needs the online login and the casino, which a host does not have.
+The listener closes at the same moment as before.
+
+The host's Battle Stats: the engine's screen (`0x100ece90`, entry `0x100ed2e0`) comes only with
+the online client's screen (`0x100ec8b0`) and cannot be used on the host: it keeps the online
+user object (`ctx+0xe4`), its entry ends with an online request (user vt+0x10 with the casino,
+`0x100ed787`), and its menu takes keys only after the online user's callbacks (`0x100ecc70`,
+`0x100ecd60`; filter `0x100ecc10`). `server.c` reads the same lines from the stats copy the end
+screen got (`take_battle_stats`: Time Played and Turns Played from the host's record, then the
+players by place with Wins, Loses or "-", in `0x100ed2e0`'s order) and draws them over the main
+menu once the end screen has gone, laid out like the engine's screen at 640×360
+(`draw_battle_stats`: a 240 px title bar, a 210 px column, 19 px rows, "Next" on the left soft
+key; scaled with the screen). OK/Enter or Back/Esc closes them once they have been on screen for
+0.5 s and 8 frames (a second press meant for the end screen does not; the frames count for a slow
+device, where such a press is handed over late), else they close after 10 s on screen; F5 closes
+them and opens the picker as usual. Meanwhile no key reaches the menu (a key that comes before the
+next tick turns them on itself) and `rg_host_can_start()` is 0, so `host=auto` and the Android
+HOST button wait. A host whose main menu is not back within 30 s of the match gets none. They come
+only after a match this player hosted: not in single player, not after a match it joined (the
+engine's own screen) and not in test mode (rgtest, the oracle). The log shows
+`host: battle stats: 0:18, 1 turns, Host Wins, Player2 Loses` with the end screen, then
+`battle stats shown (N ms after the match)` and
+`battle stats closed (key|time|F5: hosting, N ms on screen)`.
 
 Engine bug fix (every game, host or client): `PlaceTileUIState::enter` (`0x100b2c20`) sets the
 state's tile-layer grid (`this+0x84 = this->layer(2)`) only for players still in the game, but
@@ -223,6 +244,18 @@ network (a chooser, `Client.picks`).
 * A `hello` with the name of a connection that is still in a match, from the same address, takes
   that connection over (a restarted game keeps its name and goes back in), as does any `hello`
   for a connection that has been silent for a while.
+* A stalled uplink does not freeze the match. `link_send` only queues the frame; each link's
+  writer thread sends the queue in order (`native/rt/link.c`; TLS records go out from a copy, so
+  the reader never waits for a send). A link whose `send()` gets nothing out for 15 s
+  (`SO_SNDTIMEO`), whose oldest queued frame has waited 15 s (a trickling uplink), or that has
+  more than 2 MB waiting ends like any dropped link (above: seats held, reconnect, rejoin). The
+  relay reads each client while it writes to it (`server/src/net.rs`: split socket, a writer per
+  client); it drops a client whose sends get nowhere for 20 s or that falls 1,024 messages
+  behind. Before 2026-12, a host whose uplink filled up blocked its game thread in a TLS send that
+  held the lock its reader needed, while the relay, blocked sending to that host, did not read it
+  either: the match froze for everyone. Until the kernel's send buffer is full (tens of KB, minutes
+  of game traffic) a silent uplink is not seen by the game; the relay drops a host it has not heard
+  from for 60 s, and the host reconnects.
 
 ### LAN relay (no setup)
 

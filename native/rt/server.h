@@ -8,9 +8,9 @@
 void rg_server_enable(const char *url, const char *room);
 int rg_server_enabled(void);
 
-/* 1 = the main menu is up (not the Online menus) and nothing is being hosted: F5, the Android
- * HOST button and the desktop's --host=auto start a game only then (also part of the rg_host_*
- * API, engine.h) */
+/* 1 = the main menu is up (not the Online menus), nothing is being hosted and the host's Battle
+ * Stats are not up: F5, the Android HOST button and the desktop's --host=auto start a game only
+ * then (also part of the rg_host_* API, engine.h) */
 int rg_host_can_start(void);
 /* 1 = the player ended the last hosting before its match (Back/Esc in the picker, the hero
  * select, the host screen or the start panel); 0 once hosting starts again */

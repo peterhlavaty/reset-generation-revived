@@ -433,6 +433,13 @@ mod platform {
 
     pub struct Saved(isize, RECT);
 
+    /// Is an Alt key down? minifb never reports Alt on Windows (its scan code table has no 0x38),
+    /// so Alt+Enter asks Windows.
+    pub fn alt_down() -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_MENU};
+        unsafe { GetKeyState(VK_MENU as i32) < 0 }
+    }
+
     /// The exe's icon (resource 1) on the window and its taskbar button.
     pub fn icon(hwnd: *mut std::ffi::c_void) {
         unsafe {
@@ -471,6 +478,9 @@ mod platform {
 #[cfg(not(windows))]
 mod platform {
     pub struct Saved;
+    pub fn alt_down() -> bool {
+        false
+    }
     pub fn icon(_: *mut std::ffi::c_void) {}
     pub fn fullscreen(_: *mut std::ffi::c_void, _: &mut Option<Saved>, on: bool) {
         if on {
@@ -548,7 +558,7 @@ fn main() {
             players = p;
             Config::save(&exe_dir, "host_players", &p.to_string());
         }
-        let alt = win.is_key_down(Key::LeftAlt) || win.is_key_down(Key::RightAlt);
+        let alt = win.is_key_down(Key::LeftAlt) || win.is_key_down(Key::RightAlt) || platform::alt_down();
         let mut pressed = win.get_keys_pressed(KeyRepeat::No);
         // in the order they came: two letters typed fast can share a frame
         pressed.sort_by_key(|k| typed.borrow().order(*k));

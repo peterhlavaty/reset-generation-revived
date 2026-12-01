@@ -62,7 +62,7 @@ start over).
 | Drop the block | hold Ctrl | **DROP** above it (or hold ROTATE / OK) | hold A |
 | Select (the choice shown at the bottom left) | Enter | **SELECT** (Android: ▬), top left | Start or X |
 | Back (the choice at the bottom right), skip the intro | Esc or Backspace | **BACK** (Android: ✕), top right; in the app also the phone's Back | B |
-| Message the others (online match) | Esc, then *Message*: type (Backspace deletes, accents become plain letters), Down to *Send*, Enter | — | — |
+| Message the others (online match) | Esc, then *Message*: type (Backspace deletes, AltGr characters like @ work, accents become plain letters), Down to *Send*, Enter (on Android Enter sends right from the text) | Android: ✕, then *Message*: the phone's keyboard opens; type, its Enter sends (the phone's Back puts the keyboard away, a tap on the game brings it back). Phone browser: — | — |
 | Host a multiplayer game (main menu) | F5 (on Macs and many laptops fn + F5) | **HOST** | — |
 | Full screen | F11 or Alt+Enter on Windows; elsewhere maximize the window | — | — |
 
@@ -98,8 +98,9 @@ players.
 
 It works over the internet between all versions (Windows, Linux, macOS, Android and the
 browser). Older versions of the game have no list: Quick Match seats them in the newest game,
-and their hosts' games start as soon as all seats are taken. After a match the host presses F5
-(HOST) again and the others choose *Play Again*.
+and their hosts' games start as soon as all seats are taken. After a match everyone sees the
+Battle Stats (the host closes them with Enter or Esc, OK or Back, or waits 10 s); then the host
+presses F5 (HOST) again and the others choose *Play Again*.
 
 * **Your name online** (letters, digits and _, up to 15): in the browser the *Online name* field
   at the top left. In the downloaded game start it once, close it, open `revived.ini` in the

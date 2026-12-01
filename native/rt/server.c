@@ -16,6 +16,8 @@
  * main menu (rg_host_can_start). The relay seats the players who pick this game; a panel shows
  * who sat down and the host starts the game (or removes a player) there: "seats", "start" and
  * "kick" (server/src/casino.rs). Back/Esc stops hosting until the match runs (stop_hosting).
+ * After the match the host gets the end screen, then its Battle Stats drawn over the main menu
+ * (host_screen_update, take_battle_stats, draw_battle_stats).
  * Everything engine-facing runs on the game thread (rg_server_pump before each tick, and the stubs
  * and hooks the engine calls); the relay socket has a thread that only queues events (in the
  * browser build the same work is polled from rg_server_pump).
@@ -784,6 +786,103 @@ static int hook_host_name(void) {
     return 0;
 }
 
+/* ------------------------------------------------------------------ the host's Battle Stats */
+/* The online client's screen (0x100ec8b0) leaves the engine's Battle Stats (0x100ece90, enter
+ * 0x100ed2e0) under its end screen; the host's LAN screen has none, and that screen cannot be
+ * shown here: its constructor keeps the online user object (ctx+0xe4), its entry ends with an
+ * online request (user vt+0x10 with the casino ctx+0xe8, 0x100ed787), and its menu takes keys
+ * only once the online user's callbacks set +0x40 (0x100ecc70) or +0x90 (0x100ecd60; filter
+ * 0x100ecc10). The host gets the same lines instead, taken from the stats copy the end screen got
+ * (host_screen_update) and drawn over the main menu once the end screen has gone
+ * (draw_battle_stats). Guest reads only: nothing here changes what the engine does.
+ * A record: +4 name, +8 type (2 = AI), +0x40 turns, +0x134 rank (1 won, < 1 none), +0x138 start
+ * and +0x13c end (ms, engine clock). */
+#define STATS_ROWS 8
+#define STATS_MS 10000                   /* on screen this long without a key (then host=auto hosts again) */
+#define STATS_GRACE_MS 500               /* OK/Back count after this long on screen... */
+#define STATS_GRACE_FRAMES 8             /* ...and this many frames: a second press for the end screen */
+#define STATS_WAIT_MS 30000              /* none if the main menu is not back this long after the match */
+static int stats_state;                  /* 0 none, 1 taken (waiting for the main menu), 2 shown */
+static uint32_t stats_at;                /* when taken, then when first drawn (host_time_ms) */
+static int stats_frames;                 /* frames drawn since shown (rg_server_compose), up to the grace's */
+static uint32_t stats_secs;
+static int stats_turns, stats_rows;
+static struct { char name[40]; const char *result; } stats_row[STATS_ROWS];
+
+/* the record of key i (0x10027430: none outside 0..count-1) */
+static uint32_t stats_rec(uint32_t stats, int i) {
+    return i >= 0 && i < (int32_t)LD32(stats + 0xc) ? LD32(LD32(stats + 0x10) + 4u * (uint32_t)i) : 0;
+}
+/* a record's name: a string (header: +0 refs, encoding in bits 28..30; +4 length; +0xc chars; c_str
+ * 0x100ee800 gives "" for an encoding of 2 or more); an empty one is "CPU" or "PLAYER", as the end
+ * screen (0x100db8c0) says */
+static void stats_name(uint32_t rec, char *out, size_t n) {
+    uint32_t hdr = LD32(rec + 4);
+    size_t k = 0;
+    if (hdr && (LD32(hdr) >> 28 & 7) < 2) {
+        uint32_t len = LD32(hdr + 4), p = LD32(hdr + 0xc);
+        while (p && k < len && k + 1 < n && LD8(p + (uint32_t)k)) { out[k] = (char)LD8(p + (uint32_t)k); k++; }
+    }
+    out[k] = 0;
+    if (!k) snprintf(out, n, "%s", LD32(rec + 8) == 2 ? "CPU" : "PLAYER");
+}
+/* The lines of Battle Stats (0x100ed2e0): Time Played (m:ss) and Turns Played from the local
+ * player's record, then for place 1..count+1 the (last) record ranked there, else the first
+ * unranked one (rank < 1) after the one taken before, with "Wins" (rank 1), "Loses" (ranked) or
+ * "-". The local player is the host: its record has the nickname (hook_host_name), and its key is
+ * 1 (the LAN host entry 0x100ca920 adds the host first, 0x10023eb0 hands out 1 first). */
+static void take_battle_stats(uint32_t stats) {
+    int count = (int32_t)LD32(stats + 0xc), last = -1;
+    if (count > 64) count = 64;              /* 5 slots for up to 4 players: never near */
+    stats_rows = 0;
+    for (int place = 1; place <= count + 1 && stats_rows < STATS_ROWS; place++) {
+        int ranked = -1, unranked = -1;
+        for (int i = 0; i <= count; i++) {
+            uint32_t r = stats_rec(stats, i);
+            if (!r) continue;
+            int32_t rank = (int32_t)LD32(r + 0x134);
+            if (rank == place) ranked = i;
+            else if (unranked < 0 && i > last && rank <= 0) unranked = i;
+        }
+        if (ranked < 0 && unranked < 0) continue;
+        if (ranked < 0) last = unranked;
+        uint32_t r = stats_rec(stats, ranked >= 0 ? ranked : unranked);
+        int32_t rank = (int32_t)LD32(r + 0x134);
+        stats_name(r, stats_row[stats_rows].name, sizeof stats_row[0].name);
+        stats_row[stats_rows++].result = rank == 1 ? "Wins" : rank > 0 ? "Loses" : "-";   /* the font draws capitals */
+    }
+    const char *nick = net_nickname();
+    char nm[40];
+    uint32_t me = 0, r1 = stats_rec(stats, 1);
+    for (int i = 0; i < count && !me; i++) {
+        uint32_t r = stats_rec(stats, i == 0 ? 1 : i == 1 ? 0 : i);  /* key 1 first */
+        if (!r) continue;
+        stats_name(r, nm, sizeof nm);
+        if (!strcmp(nm, nick)) me = r;
+    }
+    if (!me) me = r1;
+    uint32_t start = me ? LD32(me + 0x138) : 0, end = me ? LD32(me + 0x13c) : 0;
+    stats_secs = end && (int32_t)(end - start) > 0 ? (end - start) / 1000u : 0;   /* as hook_time_played */
+    stats_turns = me ? (int32_t)LD32(me + 0x40) : 0;
+    stats_state = 1;
+    stats_at = host_time_ms();
+    char line[160];
+    size_t len = 0;
+    line[0] = 0;
+    for (int i = 0; i < stats_rows && len < sizeof line; i++) {
+        int w = snprintf(line + len, sizeof line - len, "%s%s %s", i ? ", " : "", stats_row[i].name, stats_row[i].result);
+        if (w < 0) break;
+        len += (size_t)w;
+    }
+    host_log("host: battle stats: %u:%02u, %d turns, %s%s", stats_secs / 60, stats_secs % 60, stats_turns, line,
+             me ? "" : " (no record of the host)");
+}
+static void close_stats(const char *why) {
+    if (stats_state == 2) host_log("host: battle stats closed (%s, %u ms on screen)", why, stats_frames ? host_time_ms() - stats_at : 0u);
+    else if (stats_state) host_log("host: battle stats dropped (%s, %u ms after the match)", why, host_time_ms() - stats_at);
+    stats_state = 0;
+}
+
 /* ------------------------------------------------------------------ the host's end screen */
 /* The LAN host screen's update (vtable 0x10187aac slot 3, 0x100ca8d0) polls the acceptor (slot 2),
  * runs the server controller (slot 5, 0x1000ddf0) and goes back to the main menu (its slot 6, a
@@ -813,6 +912,7 @@ static void host_screen_update(int arg) {
             tcall(0x100273d0, end_stats, 0, 0, 0, 0);               /* stats constructor */
         }
         tcall(0x10027b10, end_stats, 1, tcall(0x10006840, ctrl, 0, 0, 0, 0), 0, 0);   /* copy: the controller goes */
+        if (serving && !test_mode) take_battle_stats(end_stats);    /* shown after the end screen */
         uint32_t end = eng_new(0x5c);
         tcall(0x100db8c0, end, 2, LD32(self + 0x10), end_stats, 0); /* end screen (ctx, stats) */
         host_log("host: the match is over; end screen");
@@ -958,6 +1058,7 @@ static int host_start(int players, int hero, const char *room_name) {
         return 0;
     }
     user_stopped = 0;
+    if (stats_state) close_stats("hosting again");
     const char *nick = net_nickname();
     if (room_name) snprintf(room, sizeof room, "%s", room_name);
     else pick_room_name();
@@ -996,12 +1097,26 @@ void rg_host_configure(int players, int hero) {
     hero_default = hero < -2 || hero > 9 ? -2 : hero;
 }
 
-/* 1 = the main menu is up and nothing is being hosted: F5 and the Android HOST button work */
+/* The end screen has gone and the main menu is back: the host's Battle Stats come up. From
+ * rg_server_pump, and from rg_server_key for a key that comes before the next pump: keys are
+ * handed over before the tick, so a press right after the end screen (one meant for it) would
+ * otherwise reach the main menu and open what is selected there. */
+static void stats_show_if_ready(uint32_t now) {
+    if (stats_state != 1 || serving || picker || picking || match_live() || !can_host_here()) return;
+    stats_state = 2;
+    stats_frames = 0;
+    host_log("host: battle stats shown (%u ms after the match)", now - stats_at);
+    stats_at = now;
+}
+
+/* 1 = the main menu is up and nothing is being hosted: F5 and the Android HOST button work. Not
+ * while the host's Battle Stats are up or about to come up (host=auto waits for them). */
 int rg_host_can_start(void) {
-    return !picker && !picking && !serving && !match_live() && can_host_here();
+    return !picker && !picking && !serving && !stats_state && !match_live() && can_host_here();
 }
 
 void rg_host_request(void) {
+    if (stats_state && can_host_here()) close_stats("F5: hosting");
     if (picker || picking || serving || match_live()) { host_log("host: already hosting"); return; }
     if (!rg_host_can_start()) { host_log("host: hosting starts from the main menu"); return; }
     picker = picker_default;
@@ -1060,6 +1175,17 @@ int rg_server_key(int down, int k) {
         return 1;
     }
     if (down && start_panel() && start_panel_key(k)) { if (k >= 0 && k < 256) held[k] = 1; return 1; }
+    /* The host's Battle Stats: OK/Enter or Back/Esc closes them (not in their first moments: a
+     * second press meant for the end screen); no key reaches the main menu under them. */
+    if (down && stats_state == 1) stats_show_if_ready(host_time_ms());
+    if (stats_state == 2) {
+        if (!down) return 0;                                        /* pressed before they came up */
+        if (k >= 0 && k < 256) held[k] = 1;
+        if ((k == 10 || k == 32 || k == 17 || k == AWT_ESCAPE || k == AWT_BACK_SPACE) &&
+            stats_frames >= STATS_GRACE_FRAMES && host_time_ms() - stats_at >= STATS_GRACE_MS)
+            close_stats("key");
+        return 1;
+    }
     if (!picker) return 0;
     if (!down) return 0;
     if (k >= 0 && k < 256) held[k] = 1;
@@ -1138,15 +1264,69 @@ static void draw_start_panel(uint32_t *buf, int w, int h) {
     rt_draw_text_centred(buf, w, h, y + bh - 4 * u - 2, 1, "UP/DOWN: CHOOSE   OK/ENTER: DO IT   BACK/ESC: STOP HOSTING", pale);
 }
 
+/* the host's Battle Stats (take_battle_stats), laid out as the engine's screen is on a joiner at
+ * 360 rows: a 240 px grey title bar at y 10-34, a 210 px dark column from y 40 down, the lines
+ * 19 px apart from y 50 (label left, value right, 9 px in from the column's sides), a spacer
+ * before the players, and the "Next" soft key at the bottom left. The main menu behind is dimmed;
+ * the font has capitals only. Any frame size: u = h/90. */
+static void draw_battle_stats(uint32_t *buf, int w, int h) {
+    const uint32_t white = 0xffffff, pale = 0xc8d2ff, bar = 0x2a2a2a, edge = 0x6a6a6a;
+    int u = h / 90 < 2 ? 2 : h / 90, sc = u >= 4 ? u / 2 : 1;      /* 4 and 2 at 360 rows */
+    int tw = 60 * u > w ? w : 60 * u, cw = 105 * u / 2 > w - 2 * u ? w - 2 * u : 105 * u / 2;
+    int tx = (w - tw) / 2, ty = 5 * u / 2, th = 6 * u, cx = (w - cw) / 2, top = 10 * u;
+    int rh = 19 * u / 4, lx = cx + 2 * u + 1, rx = cx + cw - 2 * u - 1, y = top + 5 * u / 2;
+    char v[24], name[40];
+    rt_shade_rect(buf, w, h, 0, 0, w, h, 150);
+    rt_fill_rect(buf, w, h, tx, ty, tx + tw, ty + th, edge);
+    rt_fill_rect(buf, w, h, tx + 1, ty + 1, tx + tw - 1, ty + th - 1, bar);
+    rt_draw_text_centred(buf, w, h, ty + (th - 7 * sc) / 2, sc, "BATTLE STATS", white);
+    rt_shade_rect(buf, w, h, cx + 1, top + 1, cx + cw - 1, h, 110);
+    rt_fill_rect(buf, w, h, cx, top, cx + cw, top + 1, edge);
+    rt_fill_rect(buf, w, h, cx, top, cx + 1, h, edge);
+    rt_fill_rect(buf, w, h, cx + cw - 1, top, cx + cw, h, edge);
+    snprintf(v, sizeof v, "%u:%02u", stats_secs / 60, stats_secs % 60);
+    rt_draw_text(buf, w, h, lx, y, sc, "TIME PLAYED", white);
+    rt_draw_text(buf, w, h, rx - rt_text_width(v, sc), y, sc, v, white);
+    y += rh;
+    snprintf(v, sizeof v, "%d", stats_turns);
+    rt_draw_text(buf, w, h, lx, y, sc, "TURNS PLAYED", white);
+    rt_draw_text(buf, w, h, rx - rt_text_width(v, sc), y, sc, v, white);
+    y += rh + 15 * u / 4;                                           /* the engine's spacer line */
+    for (int i = 0; i < stats_rows && y + 7 * sc <= h - 8 * u; i++, y += rh) {
+        const char *res = stats_row[i].result;
+        int rw = rt_text_width(res, sc);
+        snprintf(name, sizeof name, "%s", stats_row[i].name);
+        rt_text_fit(name, sc, rx - lx - rw - 6 * sc);
+        rt_draw_text(buf, w, h, lx, y, sc, name, white);
+        rt_draw_text(buf, w, h, rx - rw, y, sc, res, white);
+    }
+    rt_draw_text_centred(buf, w, h, h - 4 * u - 2, 1, "OK/ENTER OR BACK/ESC: CLOSE", pale);
+    int kw = 24 * u > w / 3 ? w / 3 : 24 * u, kh = 6 * u;           /* the soft key, as "Next" */
+    rt_fill_rect(buf, w, h, 0, h - kh, kw, h, edge);
+    rt_fill_rect(buf, w, h, 0, h - kh + 1, kw - 1, h, bar);
+    rt_draw_text(buf, w, h, (kw - rt_text_width("NEXT", sc)) / 2, h - kh + (kh - 7 * sc) / 2, sc, "NEXT", white);
+}
+
 const uint32_t *rg_server_compose(const uint32_t *fb, int w, int h) {
-    int st = rg_host_state();
-    if (st != 1 && st != 3) return fb;
+    int st = rg_host_state(), stats = st == 0 && stats_state == 2;
+    if (stats) {
+        /* The grace and the time-out count from the first frame. The grace also counts frames,
+         * for a slow device: a key pressed while one step takes long is handed over only after
+         * that step, late, though it was meant for the end screen. */
+        if (!stats_frames) stats_at = host_time_ms();
+        if (stats_frames < STATS_GRACE_FRAMES) stats_frames++;
+    }
+    if (st != 1 && st != 3 && !stats) return fb;
     static uint32_t *buf;
     static size_t cap;
     size_t n = (size_t)w * h;
     if (cap < n) { free(buf); buf = (uint32_t *)malloc(n * 4); cap = buf ? n : 0; }
     if (!buf) return fb;
     memcpy(buf, fb, n * 4);
+    if (stats) {
+        draw_battle_stats(buf, w, h);
+        return buf;
+    }
     const uint32_t gold = 0xffc828, white = 0xffffff, pale = 0xc8d2ff;
     if (st == 3 && start_panel()) {
         draw_start_panel(buf, w, h);
@@ -1234,6 +1414,7 @@ void rg_server_init(void) {
     if (LD32(0x10188b68) == 0x100df500) ST32(0x10188b68, rt_stub_register("acceptor.setController", acc_set_controller, 0));
     else host_log("host: acceptor vtable differs; hosting will not work");
     end_stats = 0;                       /* a new engine: a new guest heap */
+    stats_state = 0;
     if (LD32(0x10187ab8) == 0x100ca8d0) ST32(0x10187ab8, rt_stub_register("lanHostScreen.update", host_screen_update, 0));
     else host_log("host: LAN host screen differs; the host gets no end screen");
     hs_vt = rt_heap_alloc(13 * 4);
@@ -1256,6 +1437,12 @@ void rg_server_pump(void) {
         picker = 0;
         host_log("host: the main menu went away; host picker closed");
     }
+    /* The host's Battle Stats (take_battle_stats) come up once the main menu is back after the
+     * end screen, and go with OK/Back (rg_server_key), after STATS_MS, or with the main menu. */
+    if (stats_state == 1 && now - stats_at > STATS_WAIT_MS) close_stats("the main menu did not come back");
+    else if (stats_state == 1) stats_show_if_ready(now);
+    else if (stats_state == 2 && (serving || picker || picking || !can_host_here())) close_stats("the main menu went away");
+    else if (stats_state == 2 && now - stats_at > STATS_MS) close_stats("time");
     /* A hero select that is no longer on top for a while (the engine replaced it) did not end
      * through onSelect/onBack: hosting would stay blocked. */
     if (picking && screens) {
