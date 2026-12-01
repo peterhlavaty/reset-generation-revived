@@ -37,6 +37,12 @@ typedef int sock_t;
 #endif
 
 #define CONNECT_TIMEOUT_MS 8000
+/* Sending never makes a caller wait for the network: link_send queues the frame for the link's
+ * writer thread. A send() that gets nothing out for STALL_MS, a frame that has waited STALL_MS in
+ * the queue, or more than OUT_MAX bytes waiting ends the link (net.c and server.c handle that as a
+ * lost relay connection). 15 s is the relay's HOST_BACK_MS and the games' ping interval. */
+#define STALL_MS 15000
+#define OUT_MAX (2u << 20)
 
 static void net_startup(void) {
 #ifdef _WIN32
@@ -116,6 +122,9 @@ static sock_t tcp_connect(const char *host, int port, int timeout_ms) {
         }
     }
     set_blocking(s, 1);
+    /* a send() that gets nothing out for STALL_MS fails (Windows then leaves the socket in an
+     * undefined state; it is not used again: the link ends) */
+    set_timeout(s, SO_SNDTIMEO, STALL_MS);
     int one = 1;
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
     return s;
@@ -125,10 +134,13 @@ static int send_all(sock_t s, const uint8_t *p, size_t n) {
     while (n) {
         int k = (int)send(s, (const char *)p, (int)n, 0);
 #ifdef _WIN32
-        if (k < 0 && WSAGetLastError() == WSAEINTR) continue;
+        int err = k < 0 ? WSAGetLastError() : 0, stuck = err == WSAETIMEDOUT || err == WSAEWOULDBLOCK;
+        if (err == WSAEINTR) continue;
 #else
-        if (k < 0 && errno == EINTR) continue;      /* a signal, not the connection */
+        int err = k < 0 ? errno : 0, stuck = err == EAGAIN || err == EWOULDBLOCK;
+        if (err == EINTR) continue;                 /* a signal, not the connection */
 #endif
+        if (stuck) host_log("link: nothing went out for %d s (SO_SNDTIMEO)", STALL_MS / 1000);
         if (k <= 0) return 0;
         p += k;
         n -= (size_t)k;
@@ -161,22 +173,37 @@ static void nap(void) {
 
 /* ------------------------------------------------------------------ links */
 /* wss:// is TLS 1.2 by BearSSL (downloaded by rgtool), trusting Let's Encrypt's roots
- * (tls_roots.h). A link's engine is shared by its reader thread and its senders under tls_lock;
- * nobody holds the lock while waiting for the network. */
+ * (tls_roots.h). A link's engine is shared by its reader thread and its writer under tls_lock;
+ * nobody holds the lock while waiting for the network (records go out from a copy: tls_flush). */
 typedef struct {
     br_ssl_client_context cc;
     br_x509_minimal_context xc;
     unsigned char buf[BR_SSL_BUFSIZE_BIDI];
+    unsigned char out[BR_SSL_BUFSIZE_OUTPUT];   /* the record on its way out */
+    int sending;                /* a thread sends records (the others leave theirs to it) */
+    int failed;                 /* a send failed: the stream is broken */
 } tls_conn;
+
+/* a frame waiting for the writer; t: when it was queued (host_time_ms) */
+typedef struct link_frame { struct link_frame *next; size_t len; uint32_t t; int opcode; uint8_t data[]; } link_frame;
 
 struct rt_link {
     sock_t s;
-    int refs, closed;
+    int refs;
     uint32_t deadline;          /* reads fail after this host_time_ms() (while connecting); 0: never */
-    pthread_mutex_t send_lock;  /* one WebSocket frame at a time */
+    /* After link_open only its writer thread sends frames: the others queue them (link_send). */
+    pthread_mutex_t send_lock;  /* the queue and the flags below */
+    pthread_cond_t send_cv;     /* a frame was queued, or the link closed */
+    link_frame *out_head, *out_tail;
+    size_t out_bytes;
+    int closed;                 /* nothing more is queued (link_close, or the link failed) */
+    int closing;                /* link_close: the queue, a TLS close_notify, then the shutdown */
+    int ended;                  /* shut down: reads end (they look every 100 ms); atomic */
     pthread_mutex_t tls_lock;
     tls_conn *tls;              /* NULL for ws:// */
 };
+
+static int has_ended(rt_link *l) { return __atomic_load_n(&l->ended, __ATOMIC_ACQUIRE); }
 
 static br_x509_trust_anchor anchors[sizeof TLS_ROOTS / sizeof TLS_ROOTS[0]];
 static size_t n_anchors;
@@ -222,15 +249,34 @@ static void load_anchors(void) {
 static int expired(rt_link *l) { return l->deadline && (int32_t)(host_time_ms() - l->deadline) >= 0; }
 
 /* The TLS steps below run with tls_lock held. */
+
+/* Sends the records the engine has ready. Each is copied out and acknowledged under the lock and
+ * sent without it, so the reader goes on reading while the network is slow. One thread sends at a
+ * time, which keeps the records in order: another one that finds records leaves them to it (it
+ * sends until none are left). After the handshake that is the writer, except for records the
+ * engine makes by itself while reading (the answer to the relay's close_notify; a renegotiation,
+ * which the relay's TLS front never asks for): the reader sends those. 0 once a send failed: part
+ * of a record may be out, so nothing after it would be read right; the connection is shut down
+ * (its reader sees the end). */
 static int tls_flush(rt_link *l) {
-    br_ssl_engine_context *e = &l->tls->cc.eng;
-    while (br_ssl_engine_current_state(e) & BR_SSL_SENDREC) {
+    tls_conn *t = l->tls;
+    br_ssl_engine_context *e = &t->cc.eng;
+    if (t->sending) return !t->failed;
+    t->sending = 1;
+    while (!t->failed && (br_ssl_engine_current_state(e) & BR_SSL_SENDREC)) {
         size_t n;
         unsigned char *b = br_ssl_engine_sendrec_buf(e, &n);
-        if (!send_all(l->s, b, n)) return 0;
+        if (n > sizeof t->out) n = sizeof t->out;
+        memcpy(t->out, b, n);
         br_ssl_engine_sendrec_ack(e, n);
+        pthread_mutex_unlock(&l->tls_lock);
+        int ok = send_all(l->s, t->out, n);
+        if (!ok) shutdown(l->s, SHUT_RDWR);
+        pthread_mutex_lock(&l->tls_lock);
+        if (!ok) t->failed = 1;
     }
-    return 1;
+    t->sending = 0;
+    return !t->failed;
 }
 
 /* Feeds the engine from the socket, waiting up to 100 ms for data (without the lock: the reader
@@ -240,7 +286,7 @@ static int tls_fill(rt_link *l) {
     pthread_mutex_unlock(&l->tls_lock);
     int r = wait_readable(l->s, 100);
     pthread_mutex_lock(&l->tls_lock);
-    if (r < 0 || (r == 0 && expired(l))) return 0;
+    if (r < 0 || has_ended(l) || (r == 0 && expired(l))) return 0;
     if (!(br_ssl_engine_current_state(e) & BR_SSL_RECVREC) || wait_readable(l->s, 0) <= 0) return 1;
     size_t n;
     unsigned char *b = br_ssl_engine_recvrec_buf(e, &n);
@@ -250,13 +296,14 @@ static int tls_fill(rt_link *l) {
     return 1;
 }
 
-/* One step on: send what is pending, or read; 0 once the connection is over. */
+/* One step on: send what is pending (unless another thread does), or read; 0 once the connection
+ * is over. */
 static int tls_step(rt_link *l) {
     unsigned st = br_ssl_engine_current_state(&l->tls->cc.eng);
-    if (st & BR_SSL_CLOSED) return 0;
-    if (st & BR_SSL_SENDREC) return tls_flush(l);
+    if ((st & BR_SSL_CLOSED) || l->tls->failed || has_ended(l)) return 0;
+    if ((st & BR_SSL_SENDREC) && !l->tls->sending) return tls_flush(l);
     if (st & BR_SSL_RECVREC) return tls_fill(l);
-    pthread_mutex_unlock(&l->tls_lock);   /* waiting for another thread to take received data */
+    pthread_mutex_unlock(&l->tls_lock);   /* waiting for another thread: to take received data, or to send */
     nap();
     pthread_mutex_lock(&l->tls_lock);
     return 1;
@@ -331,7 +378,10 @@ static int raw_send(rt_link *l, const uint8_t *p, size_t n) {
 /* Some bytes (> 0), or 0 once the connection is over. */
 static int raw_recv_some(rt_link *l, uint8_t *p, size_t n) {
     if (l->tls) return tls_recv_some(l, p, n);
-    while (l->deadline) {
+    /* in 100 ms steps: a link that ended here returns (on Windows shutdown() does not wake a recv()
+     * waiting in another thread) */
+    for (;;) {
+        if (has_ended(l)) return 0;
         int r = wait_readable(l->s, 100);
         if (r < 0 || (r == 0 && expired(l))) return 0;
         if (r > 0) break;
@@ -363,6 +413,7 @@ static rt_link *conn_open(const url_parts *u, int timeout_ms, const char *who) {
     l->refs = 1;
     l->deadline = (host_time_ms() + (uint32_t)timeout_ms) | 1;
     pthread_mutex_init(&l->send_lock, NULL);
+    pthread_cond_init(&l->send_cv, NULL);
     pthread_mutex_init(&l->tls_lock, NULL);
     int err = u->tls ? tls_start(l, u->host) : 0;
     if (err) {
@@ -384,6 +435,97 @@ static rt_link *conn_open_any(url_parts *u, int timeout_ms, const char *who) {
         if (l && who) host_log("%s: using ws://%s (no wss://)", who, u->host);
     }
     return l;
+}
+
+/* A frame as a client sends it (masked). */
+static link_frame *make_frame(int opcode, const void *data, size_t len) {
+    uint8_t hdr[14], mask[4];
+    size_t h = 0;
+    uint32_t r = (uint32_t)rand() ^ (uint32_t)time(NULL) * 2654435761u;
+    memcpy(mask, &r, 4);
+    hdr[h++] = (uint8_t)(0x80 | opcode);
+    if (len < 126) hdr[h++] = (uint8_t)(0x80 | len);
+    else if (len < 65536) { hdr[h++] = 0x80 | 126; hdr[h++] = (uint8_t)(len >> 8); hdr[h++] = (uint8_t)len; }
+    else { hdr[h++] = 0x80 | 127; for (int i = 7; i >= 0; i--) hdr[h++] = (uint8_t)((uint64_t)len >> (i * 8)); }
+    memcpy(hdr + h, mask, 4);
+    h += 4;
+    link_frame *f = (link_frame *)malloc(sizeof *f + h + len);
+    f->next = NULL;
+    f->len = h + len;
+    f->t = host_time_ms();
+    f->opcode = opcode;
+    memcpy(f->data, hdr, h);
+    for (size_t i = 0; i < len; i++) f->data[h + i] = ((const uint8_t *)data)[i] ^ mask[i & 3];
+    return f;
+}
+
+/* The queue (send_lock held). */
+static void enqueue(rt_link *l, link_frame *f) {
+    if (l->out_tail) l->out_tail->next = f; else l->out_head = f;
+    l->out_tail = f;
+    l->out_bytes += f->len;
+    pthread_cond_signal(&l->send_cv);
+}
+static void drop_queue(rt_link *l) {
+    while (l->out_head) { link_frame *n = l->out_head->next; free(l->out_head); l->out_head = n; }
+    l->out_tail = NULL;
+    l->out_bytes = 0;
+}
+
+/* The link failed (send_lock held): what is queued is dropped, nothing more goes out on the broken
+ * stream, and the connection is shut down: its reader sees the end within 100 ms (net.c and
+ * server.c handle a lost relay connection; a hosted match holds its players' seats until they are
+ * back). */
+static void link_fail(rt_link *l) {
+    l->closed = 1;
+    drop_queue(l);
+    shutdown(l->s, SHUT_RDWR);
+    __atomic_store_n(&l->ended, 1, __ATOMIC_RELEASE);
+    pthread_cond_signal(&l->send_cv);
+}
+
+/* The link's writer (from link_open until it is closed or fails): sends the queued frames in
+ * order; after link_close's frame TLS's close_notify, then it shuts the connection down. It is the
+ * only thread that waits for the network to take our frames, so a slow or stalled uplink never
+ * holds up the game thread; SO_SNDTIMEO (STALL_MS) bounds that wait. (The reader may still send
+ * TLS records the engine makes by itself while reading: tls_flush.) */
+static void *writer(void *arg) {
+    rt_link *l = (rt_link *)arg;
+    pthread_mutex_lock(&l->send_lock);
+    for (;;) {
+        while (!l->out_head && !l->closed) pthread_cond_wait(&l->send_cv, &l->send_lock);
+        link_frame *f = l->out_head;
+        if (!f) break;                       /* closed, and what was queued before went out */
+        l->out_head = f->next;
+        if (!l->out_head) l->out_tail = NULL;
+        l->out_bytes -= f->len;
+        pthread_mutex_unlock(&l->send_lock);
+        int ok = raw_send(l, f->data, f->len);
+        pthread_mutex_lock(&l->send_lock);
+        if (!ok) {
+            /* Part of the frame (or of a TLS record) may be out: nothing after it would be read
+             * right, and its sender counted it as sent (link_send returned 1). End the link. */
+            if (f->opcode != 8 && !has_ended(l))
+                host_log("link: sending a %u-byte frame failed; closing the connection", (unsigned)f->len);
+            link_fail(l);
+        }
+        free(f);
+    }
+    int bye = l->closing && !has_ended(l);
+    pthread_mutex_unlock(&l->send_lock);
+    if (bye && l->tls) {
+        /* if the reader is sending (it answers the relay's close_notify), this one is not needed */
+        pthread_mutex_lock(&l->tls_lock);
+        br_ssl_engine_close(&l->tls->cc.eng);
+        tls_flush(l);
+        pthread_mutex_unlock(&l->tls_lock);
+    }
+    pthread_mutex_lock(&l->send_lock);
+    shutdown(l->s, SHUT_RDWR);
+    __atomic_store_n(&l->ended, 1, __ATOMIC_RELEASE);   /* a waiting link_read returns 0 */
+    pthread_mutex_unlock(&l->send_lock);
+    link_release(l);                         /* the writer's reference */
+    return NULL;
 }
 
 rt_link *link_open(const char *url, const char *who) {
@@ -410,6 +552,15 @@ rt_link *link_open(const char *url, const char *who) {
         link_release(l);
         return NULL;
     }
+    link_ref(l);                             /* the writer's */
+    pthread_t t;
+    if (pthread_create(&t, NULL, writer, l) != 0) {
+        host_log("%s: no thread for sending to %s", who, url);
+        link_release(l);
+        link_release(l);
+        return NULL;
+    }
+    pthread_detach(t);
     return l;
 }
 
@@ -418,45 +569,35 @@ void link_ref(rt_link *l) { __atomic_add_fetch(&l->refs, 1, __ATOMIC_SEQ_CST); }
 void link_release(rt_link *l) {
     if (!l || __atomic_sub_fetch(&l->refs, 1, __ATOMIC_SEQ_CST) != 0) return;
     closesock(l->s);
+    drop_queue(l);
     pthread_mutex_destroy(&l->send_lock);
+    pthread_cond_destroy(&l->send_cv);
     pthread_mutex_destroy(&l->tls_lock);
     free(l->tls);
     free(l);
 }
 
-static int send_frame(rt_link *l, int opcode, const void *data, size_t len) {
-    uint8_t hdr[14], mask[4];
-    size_t h = 0;
-    uint32_t r = (uint32_t)rand() ^ (uint32_t)time(NULL) * 2654435761u;
-    memcpy(mask, &r, 4);
-    hdr[h++] = (uint8_t)(0x80 | opcode);
-    if (len < 126) hdr[h++] = (uint8_t)(0x80 | len);
-    else if (len < 65536) { hdr[h++] = 0x80 | 126; hdr[h++] = (uint8_t)(len >> 8); hdr[h++] = (uint8_t)len; }
-    else { hdr[h++] = 0x80 | 127; for (int i = 7; i >= 0; i--) hdr[h++] = (uint8_t)((uint64_t)len >> (i * 8)); }
-    memcpy(hdr + h, mask, 4);
-    h += 4;
-    uint8_t *buf = (uint8_t *)malloc(h + len);
-    memcpy(buf, hdr, h);
-    for (size_t i = 0; i < len; i++) buf[h + i] = ((const uint8_t *)data)[i] ^ mask[i & 3];
-    int ok = !l->closed && raw_send(l, buf, h + len);
-    if (!ok && !l->closed) {
-        /* Part of the frame (or of a TLS record, which tls_flush would send again from its start)
-         * may be out: nothing after it would be read right, and a caller that ignores the result
-         * would lose the message silently. End the link: its reader sees that (net.c and server.c
-         * handle a lost relay connection), and nothing more goes out on the broken stream. */
-        if (opcode != 8) host_log("link: sending a %u-byte frame failed; closing the connection", (unsigned)len);
-        l->closed = 1;
-        shutdown(l->s, SHUT_RDWR);
-    }
-    free(buf);
-    return ok;
-}
-
+/* Queues the frame for the writer. A connection that does not keep up ends here rather than let
+ * the game play on minutes behind: a frame has waited STALL_MS (a trickling uplink never makes
+ * send() time out), or OUT_MAX bytes wait. */
 int link_send(rt_link *l, int opcode, const void *data, size_t len) {
     if (!l) return 0;
+    link_frame *f = make_frame(opcode, data, len);
     pthread_mutex_lock(&l->send_lock);
-    int ok = send_frame(l, opcode, data, len);
+    int ok = !l->closed;
+    int32_t waited = ok && l->out_head ? (int32_t)(host_time_ms() - l->out_head->t) : 0;
+    if (ok && l->out_head && (l->out_bytes + f->len > OUT_MAX || waited > STALL_MS)) {
+        host_log("link: %u bytes are waiting to go out, the oldest for %u ms (the connection does not keep up); closing it",
+                 (unsigned)l->out_bytes, (unsigned)waited);
+        link_fail(l);
+        ok = 0;
+    }
+    if (ok) {
+        enqueue(l, f);
+        f = NULL;
+    }
     pthread_mutex_unlock(&l->send_lock);
+    free(f);
     return ok;
 }
 
@@ -481,7 +622,7 @@ int link_read(rt_link *l, uint8_t *buf, size_t cap, size_t *len) {
         if (!raw_recv(l, p, (size_t)n)) return 0;
         for (uint64_t i = 0; i < n && (h[1] & 0x80); i++) p[i] ^= mask[i & 3];
         if (op == 8) return 0;
-        if (op == 9) { link_send(l, 10, ctl, (size_t)n); continue; }
+        if (op == 9) { link_send(l, 10, ctl, (size_t)n); continue; }   /* queued: the reader never waits on a send */
         if (control) continue;                                  /* pong */
         if (op) first = op;
         have += (size_t)n;
@@ -495,21 +636,18 @@ int link_read(rt_link *l, uint8_t *buf, size_t cap, size_t *len) {
     }
 }
 
+/* Does not wait: the writer sends the close frame after what is queued, then shuts down. */
 void link_close(rt_link *l) {
     if (!l) return;
+    link_frame *f = make_frame(8, "", 0);
     pthread_mutex_lock(&l->send_lock);
     if (!l->closed) {
-        send_frame(l, 8, "", 0);
-        l->closed = 1;
-        if (l->tls) {
-            pthread_mutex_lock(&l->tls_lock);
-            br_ssl_engine_close(&l->tls->cc.eng);
-            tls_flush(l);
-            pthread_mutex_unlock(&l->tls_lock);
-        }
-        shutdown(l->s, SHUT_RDWR);
+        enqueue(l, f);
+        f = NULL;
+        l->closed = l->closing = 1;
     }
     pthread_mutex_unlock(&l->send_lock);
+    free(f);
 }
 
 /* ------------------------------------------------------------------ relay choice */

@@ -10,16 +10,22 @@
 typedef struct rt_link rt_link;
 
 /* Connects and upgrades to a WebSocket. NULL on failure (logged as "<who>: ..."). The link has
- * one reference, the caller's. */
+ * one reference, the caller's (and its writer thread one of its own until it is closed). */
 rt_link *link_open(const char *url, const char *who);
 void link_ref(rt_link *l);
 void link_release(rt_link *l);   /* frees the link with its last reference */
-/* One frame (masked, as from a client); any thread. 0 once the link is closed or broken. */
+/* Queues one frame (masked, as from a client) and returns at once (link.c: the link's writer
+ * thread sends it; the browser: the page's WebSocket); any thread, in order. 0 once the link is
+ * closed or broken. A frame that fails later (in link.c also 15 s without progress, or 2 MB
+ * waiting) ends the link: its link_read returns 0. */
 int link_send(rt_link *l, int opcode, const void *data, size_t len);
 /* The next text (1) or binary (2) frame into buf (a NUL is added after it: cap must leave room);
  * pings are answered and pongs skipped. 0 when the connection ended (or a frame was too big). */
 int link_read(rt_link *l, uint8_t *buf, size_t cap, size_t *len);
-/* Sends a close frame and shuts the connection down: a blocked link_read returns 0. */
+/* Queues a close frame after what is queued; the writer then shuts the connection down (a waiting
+ * link_read returns 0). Does not wait: a frame that must reach the relay before the process exits
+ * would have to wait for that (no caller needs it). Every link from link_open is closed before
+ * its last release (its writer runs until then). */
 void link_close(rt_link *l);
 
 /* The browser build has one thread (RT_NO_THREADS): its links (the page's WebSocket,

@@ -196,6 +196,15 @@ static void *reader(void *arg) {
     free(msg);
     link_release(a.l);
     on_disconnect(a.gen);
+    /* A request waiting for its reply gets an error now, not after REQUEST_TIMEOUT_MS: link_send
+     * only queues, so a send that fails ends the link here rather than in request(). */
+    pthread_mutex_lock(&lock);
+    if (a.gen == ws_generation) {
+        snprintf(reply, sizeof reply, "{\"t\":\"error\",\"code\":\"closed\"}");
+        reply_seq++;
+        pthread_cond_broadcast(&reply_cv);
+    }
+    pthread_mutex_unlock(&lock);
     return NULL;
 }
 

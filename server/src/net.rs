@@ -8,6 +8,7 @@
 //! TLS is left to a reverse proxy (nginx in front of the public server); LAN play is plain.
 
 use crate::relay::{Config, Out, Relay, MAX_PACKET};
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
@@ -28,6 +29,10 @@ const HEAD_LIMIT: usize = 8192;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages queued for one client before it counts as too slow and is dropped.
 const QUEUE: usize = 1024;
+/// A send to a client that gets nowhere this long drops it (its connection takes nothing). A bit
+/// longer than the games' own limit (15 s, native/rt/link.c): when a whole path stalls, the side
+/// that can reconnect acts first.
+const SEND_STALL: Duration = Duration::from_secs(20);
 
 pub struct Options {
     pub listen: SocketAddr,
@@ -242,8 +247,8 @@ async fn connection(mut stream: TcpStream, peer: IpAddr, shared: Rc<Shared>) -> 
     Some(())
 }
 
-async fn client(mut ws: WebSocketStream<TcpStream>, addr: IpAddr, shared: Rc<Shared>) {
-    let (tx, mut rx) = mpsc::channel::<Out>(QUEUE);
+async fn client(ws: WebSocketStream<TcpStream>, addr: IpAddr, shared: Rc<Shared>) {
+    let (tx, rx) = mpsc::channel::<Out>(QUEUE);
     let slow = Rc::new(Notify::new());
     let slow2 = slow.clone();
     let sink = Box::new(move |o: Out| {
@@ -255,9 +260,16 @@ async fn client(mut ws: WebSocketStream<TcpStream>, addr: IpAddr, shared: Rc<Sha
         let now = shared.now();
         shared.relay.borrow_mut().connect_from(now, sink, Some(addr))
     };
+    // Reading and writing go on side by side: a client whose connection takes nothing more (it
+    // does not read, or its network stalls) holds up only its own writer, never the reading of what
+    // it sends (else each side could wait for the other once both TCP buffers are full). A writer
+    // that gets nowhere for SEND_STALL, or falls QUEUE messages behind (`slow`), drops the client.
+    let (out, mut input) = ws.split();
+    let writer = write_out(out, rx);
+    tokio::pin!(writer);
     loop {
         tokio::select! {
-            msg = ws.next() => {
+            msg = input.next() => {
                 let now = shared.now();
                 match msg {
                     Some(Ok(Message::Text(t))) => shared.relay.borrow_mut().on_text(now, id, t.as_str()),
@@ -271,26 +283,38 @@ async fn client(mut ws: WebSocketStream<TcpStream>, addr: IpAddr, shared: Rc<Sha
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }
             }
-            out = rx.recv() => {
-                let Some(out) = out else { break };
-                let msg = match out {
-                    Out::Text(s) => Message::text(s),
-                    Out::Binary(b) => Message::binary(b),
-                    Out::Close(code, reason) => {
-                        let frame = CloseFrame { code: CloseCode::from(code), reason: reason.into() };
-                        let _ = tokio::time::timeout(Duration::from_secs(2), ws.close(Some(frame))).await;
-                        break;
-                    }
-                };
-                // flush only when nothing else is queued: one syscall per burst
-                let r = if rx.is_empty() { ws.send(msg).await } else { ws.feed(msg).await };
-                if r.is_err() {
-                    break;
-                }
-            }
+            _ = &mut writer => break,
             _ = slow.notified() => break,
         }
     }
     let now = shared.now();
     shared.relay.borrow_mut().disconnect(now, id);
+}
+
+/// Sends the relay's messages to one client, in order, until it is closed, its connection fails or
+/// a send gets nowhere for SEND_STALL.
+async fn write_out(mut ws: SplitSink<WebSocketStream<TcpStream>, Message>, mut rx: mpsc::Receiver<Out>) {
+    while let Some(out) = rx.recv().await {
+        let msg = match out {
+            Out::Text(s) => Message::text(s),
+            Out::Binary(b) => Message::binary(b),
+            Out::Close(code, reason) => {
+                let frame = CloseFrame { code: CloseCode::from(code), reason: reason.into() };
+                let _ = tokio::time::timeout(Duration::from_secs(2), ws.send(Message::Close(Some(frame)))).await;
+                return;
+            }
+        };
+        // flush only when nothing else is queued: one syscall per burst
+        let last = rx.is_empty();
+        let sent = tokio::time::timeout(SEND_STALL, async {
+            if last {
+                ws.send(msg).await
+            } else {
+                ws.feed(msg).await
+            }
+        });
+        if !matches!(sent.await, Ok(Ok(()))) {
+            return;
+        }
+    }
 }
