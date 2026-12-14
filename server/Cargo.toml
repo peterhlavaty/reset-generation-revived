@@ -15,6 +15,9 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 indexmap = "2"
+# resume tokens: 128 random bits from the OS; the relay keeps (and hosts learn) their SHA-256 only
+getrandom = "0.4"
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }

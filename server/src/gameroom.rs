@@ -205,7 +205,14 @@ impl GameRoom {
             return;
         }
         p.announced = true;
-        net.ctl(s, json!({"t": "player_joined", "pid": p.sid, "name": net.name(p.id)}));
+        let mut msg = json!({"t": "player_joined", "pid": p.sid, "name": net.name(p.id)});
+        // a seat given with a resume token: its name (the host's engine knows the seat by it, an
+        // older host only by it) and the token's seal, which a newer host matches a held seat by
+        if let Some((name, seal)) = net.seat_in(p.id, &self.name.to_lowercase()) {
+            msg["name"] = json!(name);
+            msg["seal"] = json!(seal);
+        }
+        net.ctl(s, msg);
     }
 
     /// Player -> server: `[u16 session id][message]`.

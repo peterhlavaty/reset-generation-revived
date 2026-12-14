@@ -21,13 +21,18 @@
 //! forgotten. A served room never passes the match (channel 0x16) between its players, also not
 //! while its host is away.
 //!
+//! Resume tokens: a player whose game says `"resume": true` in its `hello` gets a secret token with
+//! its seat when a hosted match starts (`seat`); the relay keeps only its seal (a hash bound to the
+//! room). Shown again (`resume`), after a crash, a restart or a lost connection, it sends the
+//! player back into that seat whatever their name now; that seat never goes to anyone by name.
+//!
 //! Protocol (WebSocket at `/ws`, docs/MULTIPLAYER.md): text frames are JSON control messages
 //! `{"t": <type>, …}`, binary frames are game packets (≤ [`MAX_PACKET`] bytes).
 //!
 //! The core is a single-threaded state machine without I/O: the transport ([`crate::net`])
 //! feeds it events with the current time and it answers through each client's [`Sink`].
 
-use crate::casino::{Casino, Offer};
+use crate::casino::{seal, unhex32, Casino, Offer};
 use crate::gameroom::GameRoom;
 use crate::wire::{frame, hex, CH_SYSTEM};
 use indexmap::IndexMap;
@@ -71,6 +76,9 @@ const PW_GAME_MS: u64 = 2_000;
 const PW_GAME_BURST: u64 = 30;
 const PW_FREE: u32 = 3;
 const PW_GAME_NETS: usize = 1_000;
+/// `resume` messages one connection may send: a token has 128 random bits (guessing one is
+/// hopeless), this only bounds the work (a hash each) and the claims kept.
+const RESUME_MAX: u8 = 8;
 const LOBBY: &str = "CasinoSystem";
 const LOBBY_KEY: &str = "casinosystem";
 
@@ -96,6 +104,14 @@ pub struct Client {
     /// Its game knows games with a password (`hello` with `lock`): it is offered them and asked
     /// for the password; older games never see them.
     pub locks: bool,
+    /// Its game keeps resume tokens (`hello` with `resume`): it gets one with its seat in a hosted
+    /// match (`seat`) and shows it to go back (`resume`).
+    pub resumes: bool,
+    /// `resume` messages it may still send.
+    resumes_left: u8,
+    /// Its seat given with a token: (room key, the seat's name, the token's seal in hex); its
+    /// room's host is told these with the player (crate::gameroom `announce`), never the token.
+    pub seat: Option<(String, String, String)>,
     room: Option<String>,
     serves: Option<String>,
     /// The hosting session's key from `serve` (its next link proves with it that it is the host).
@@ -167,6 +183,14 @@ impl Net {
     }
     pub fn locks(&self, c: ClientId) -> bool {
         self.clients.get(&c).is_some_and(|c| c.locks)
+    }
+    pub fn resumes(&self, c: ClientId) -> bool {
+        self.clients.get(&c).is_some_and(|c| c.resumes)
+    }
+    /// The seat this connection holds with a token in this room (key): (its name, the seal).
+    pub fn seat_in(&self, c: ClientId, key: &str) -> Option<(&str, &str)> {
+        let (k, name, seal) = self.clients.get(&c)?.seat.as_ref()?;
+        (k == key).then_some((name.as_str(), seal.as_str()))
     }
     pub fn name(&self, c: ClientId) -> &str {
         self.clients.get(&c).and_then(|c| c.name.as_deref()).unwrap_or("?")
@@ -253,6 +277,11 @@ fn valid_name(s: &str) -> bool {
 
 fn valid_key(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// A resume token as the relay gives them: 32 lower-case hex digits.
+fn valid_token(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn valid_room(s: &str) -> bool {
@@ -371,6 +400,9 @@ impl Relay {
                 addr,
                 picks: false,
                 locks: false,
+                resumes: false,
+                resumes_left: RESUME_MAX,
+                seat: None,
                 room: None,
                 serves: None,
                 host_key: None,
@@ -422,6 +454,7 @@ impl Relay {
                     self.stop_serving(c, if abort { Stop::Abort } else { Stop::Done });
                 }
             }
+            "resume" => self.resume(c, room, m.get("token").and_then(Value::as_str)),
             "rooms" => self.ctl(c, json!({"t": "rooms", "rooms": self.room_list()})),
             // Quick Match: a player picks a hosted game; its host starts it or sends a player away
             "pick" => {
@@ -470,7 +503,7 @@ impl Relay {
                 o.id != c
                     && o.serves.is_none()
                     && o.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(base))
-                    && (o.last_seen + STALE_MS < now || (addr.is_some() && o.addr == addr && playing(o)))
+                    && (o.last_seen + STALE_MS < now || (addr.is_some() && o.addr == addr && playing(o) && !self.casino.holds_pass(o.id)))
             })
             .map(|o| o.id)
             .collect();
@@ -497,8 +530,36 @@ impl Relay {
         cl.name = Some(name.clone());
         cl.picks = m.get("pick").and_then(Value::as_bool) == Some(true);
         cl.locks = m.get("lock").and_then(Value::as_bool) == Some(true);
-        // `lock`: this relay keeps games with a password (a host's game serves one only then)
-        self.ctl(c, json!({"t": "welcome", "v": PROTOCOL_VERSION, "id": format!("c{c}"), "name": name, "lock": true}));
+        cl.resumes = m.get("resume").and_then(Value::as_bool) == Some(true);
+        // `lock`: this relay keeps games with a password (a host's game serves one only then);
+        // `resume`: it gives resume tokens and takes them back (`resume`), and tells hosts seals
+        let welcome = json!({"t": "welcome", "v": PROTOCOL_VERSION, "id": format!("c{c}"), "name": name, "lock": true, "resume": true});
+        self.ctl(c, welcome);
+    }
+
+    /// A player's game shows the token of a seat it was given (`seat`), e.g. after it restarted or
+    /// lost its connection. The token of a seat waiting in a match: `resumed`, and Quick Match
+    /// sends the player back into it whatever their name now (crate::casino `pass_back`); that
+    /// seat's old connection, still here, is the same player's and is closed. The token of a match
+    /// the relay does not know (it restarted) is kept for when its host serves it again (`adopt`).
+    /// Any other gets no answer at all.
+    fn resume(&mut self, c: ClientId, room: Option<&str>, token: Option<&str>) {
+        let cl = self.net.clients.get_mut(&c).unwrap();
+        if cl.resumes_left == 0 {
+            return;
+        }
+        cl.resumes_left -= 1;
+        let (Some(room), Some(token)) = (room.filter(|r| valid_room(r)), token.filter(|t| valid_token(t))) else { return };
+        let key = room.to_lowercase();
+        let (mine, old) = self.casino.claim(&self.net, c, &key, seal(&key, token));
+        if let Some(o) = old {
+            self.net.log(&format!("replacing connection c{o} of {}: its seat's token is back", self.net.name(o)));
+            self.close(o, 4002, "replaced");
+        }
+        if mine {
+            self.net.log(&format!("{} has a seat waiting in {room}", self.net.name(c)));
+            self.ctl(c, json!({"t": "resumed", "room": room}));
+        }
     }
 
     /// create: make the room (joins it if it exists and has space: two players creating the same
@@ -514,13 +575,13 @@ impl Relay {
             self.net.log(&format!("{} -> {room_name}: its host is gone", self.net.name(c)));
             return self.close(c, 4003, "host gone");
         }
-        // a game with a password: only the players the casino sent there get in, not whoever
-        // knows its room's name (nor a dropped player's name); the others hear what they would
-        // of a room that is not there, so names cannot be tried out to find it
+        // a game with a password, and any started hosted match: only the players the casino sent
+        // there get in, not whoever knows its room's name (nor a dropped player's name); the
+        // others hear what they would of a room that is not there, so names cannot be tried out
         let not_found = json!({"t": "error", "op": op, "room": room_name, "code": "not_found"});
         let inside = self.net.clients[&c].room.as_deref() == Some(key.as_str());
         if !inside && !self.casino.may_enter(c, &key) {
-            self.net.log(&format!("{} -> {room_name}: refused, it has a password", self.net.name(c)));
+            self.net.log(&format!("{} -> {room_name}: refused, not sent there", self.net.name(c)));
             return self.ctl(c, not_found);
         }
         // a hosted game's room (HOST_…, or one a game server serves) is made only for the players
@@ -670,14 +731,28 @@ impl Relay {
             return self.casino.host_back(&mut self.net, &key, c);
         }
         // A running match the relay does not know (it restarted, or the host's link came back
-        // after its players were sent away): the host holds the seats named in `held`.
+        // after its players were sent away): the host holds the seats named in `held`; `seals`
+        // (a newer host's) gives the seal of each seat that was given with a resume token.
         if running && !self.casino.is_running(&key) {
-            let held: Vec<&str> = m
-                .get("held")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(Value::as_str).filter(|n| valid_name(n)).take(8).collect())
-                .unwrap_or_default();
-            return self.casino.adopt(&mut self.net, &key, room_name, &held, pw);
+            // each name once (in any case), at most 8 (a match has 4 players)
+            let mut held: Vec<&str> = Vec::new();
+            for n in m.get("held").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                if held.len() < 8 && valid_name(n) && !held.iter().any(|h| h.eq_ignore_ascii_case(n)) {
+                    held.push(n);
+                }
+            }
+            // the seal of each held seat, looked up by its name: other entries, however many,
+            // cannot push a held seat's seal out (it would then go by name)
+            let seals_by_name = m.get("seals").and_then(Value::as_object);
+            let seals: Vec<(&str, [u8; 32])> = held
+                .iter()
+                .filter_map(|&n| {
+                    let o = seals_by_name?;
+                    let s = o.get(n).or_else(|| o.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, s)| s))?;
+                    Some((n, unhex32(s.as_str()?)?))
+                })
+                .collect();
+            return self.casino.adopt(&mut self.net, &key, room_name, &held, &seals, pw);
         }
         // A host player's game (rg.HostServer): Quick Match fills its room with `players` players.
         if let Some(n) = m.get("players").and_then(Value::as_f64) {
@@ -798,9 +873,13 @@ impl Relay {
                 if let Some(name) = &name {
                     // a game room: may the player come back?
                     if lost {
-                        self.casino.dropped_out(&self.net, &key, name);
+                        self.casino.dropped_out(&self.net, &key, c, name);
                     } else {
-                        self.casino.left_game(&key, name);
+                        self.casino.left_game(&key, c, name);
+                        let cl = self.net.clients.get_mut(&c).unwrap();
+                        if cl.seat.as_ref().is_some_and(|s| s.0 == key) {
+                            cl.seat = None; // its token is over
+                        }
                     }
                 }
             }
@@ -888,6 +967,7 @@ impl Relay {
         cl.out = Box::new(|_| {});
         self.stop_serving(c, Stop::Lost);
         self.leave(c, true, false);
+        self.casino.gone(&self.net, c);
         let name = self.net.clients.shift_remove(&c).and_then(|cl| cl.name).unwrap_or_default();
         self.net.log(&format!("bye c{c} {name}"));
     }

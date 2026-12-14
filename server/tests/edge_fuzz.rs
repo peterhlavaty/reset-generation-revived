@@ -2146,7 +2146,7 @@ impl World {
         let Some(pc) = self.players[p].pc.as_ref() else { return };
         let c = pc.c.clone();
         let t = &mut self.t;
-        match k % 16 {
+        match k % 20 {
             0 => t.relay.on_text(t.now, c.id, "{\"t\":\"pick\""),
             1 => t.send(&c, json!({"t": "pick"})),
             2 => t.send(&c, json!({"t": "pick", "id": [1, 2]})),
@@ -2162,7 +2162,21 @@ impl World {
             12 => t.send(&c, json!({"t": "move", "room": format!("HOST_H{}_{}", k % 4, k % 3)})),
             13 => t.send(&c, json!({"t": "leave"})),
             14 => t.send(&c, json!({"t": "join", "room": LOBBY})),
-            _ => t.send(&c, json!({"t": "pick", "id": BASE as u64 + 1 + (k as u64 % 8)})),
+            15 => t.send(&c, json!({"t": "pick", "id": BASE as u64 + 1 + (k as u64 % 8)})),
+            // resume tokens: guesses for running matches' rooms, malformed ones, more than allowed
+            16 => t.send(&c, json!({"t": "resume", "room": format!("HOST_H{}_{}", k % 4, k % 3), "token": format!("{:032x}", k as u128 * 0x9e37_79b9_7f4a_7c15)})),
+            17 => t.send(&c, json!({"t": "resume", "room": k, "token": [k]})),
+            18 => {
+                for i in 0..10u8 {
+                    t.send(&c, json!({"t": "resume", "room": format!("HOST_H{}_1", i % 4), "token": format!("{:032x}", i)}));
+                }
+            }
+            // a running serve naming seals for seats it does not hold, and junk seals
+            _ => t.send(
+                &c,
+                json!({"t": "serve", "room": format!("HOST_X{p}_1"), "key": "0123456789abcdef", "running": true, "held": ["P0", "P1"],
+                       "seals": {"P0": "0".repeat(64), "P1": "zz", "P2": 5}}),
+            ),
         }
         self.seen_p(p);
     }

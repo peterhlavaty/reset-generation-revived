@@ -41,6 +41,13 @@
 //! one stays (that host's engine still holds their seat). A host that does not come back ends the
 //! match and its ways back (the relay disconnects its players). Players matched into a hosted room
 //! whose host is gone (it left during the lock) are disconnected instead: no one would start it.
+//!
+//! Resume tokens: when a hosted game starts, each player whose game keeps them gets a secret
+//! token for their seat (`seat`; a [`Pass`] keeps its seal). Such a seat is never given by name:
+//! only the connection that shows its token (crate::relay `resume`) goes back into it, by Quick
+//! Match as above (also into a game with a password: the token is enough), whatever its name now.
+//! Seats of older games go by name as described above. A started hosted match's room admits only
+//! the connections sent there.
 
 use crate::relay::{ClientId, Guesses, Net, MAX_NAME};
 use crate::wire::*;
@@ -58,6 +65,8 @@ const HOST_ID_BASE: u32 = 900_000_000;
 const LIST_MAX: usize = 255;
 /// Games offered to a player who chooses.
 const GAMES_MAX: usize = 20;
+/// Tokens of matches the relay does not know (yet) kept per connection (crate::relay `resume`).
+const CLAIMS_MAX: usize = 4;
 pub const MATCHMAKER_NAME: &str = "QuickMatch";
 
 /// The heroes by the engine's index, as the profile's `heroType` names them (0x10038940).
@@ -153,6 +162,66 @@ struct Kick {
     at: u64,
 }
 
+/// A seat given with a resume token: only the connection that shows the token gets it back.
+struct Pass {
+    /// The seat's name (the player's when it was given: the host's engine knows it by that).
+    name: String,
+    /// The token's seal (see [`seal`]); the token itself is not kept.
+    seal: [u8; 32],
+    /// The connection in the seat (or on its way there), or the last one that was.
+    holder: Option<ClientId>,
+    /// Since when the seat waits for its player (`None`: they are in it or on their way).
+    away: Option<u64>,
+    /// The player's casino id then (0: unknown): kept when they come back under another name.
+    pid: u32,
+    /// Its game has the token: the holder answered the LOCK sent after `seat`, entered the room,
+    /// or showed the token. Until then a drop gives the seat the old way back (by name).
+    confirmed: bool,
+}
+
+/// A new resume token: 128 random bits from the OS as 32 hex digits (none if the OS gives none:
+/// the seat then goes by name, as an older game's does).
+fn new_token() -> Option<String> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).ok()?;
+    Some(hex(&b))
+}
+
+/// What the relay keeps of a resume token, and tells the seat's host: SHA-256 over a label, the
+/// room key and the token. It proves the token without being it, and only for that room.
+pub fn seal(key: &str, token: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"rg-seat-v1\n");
+    h.update(key.as_bytes());
+    h.update(b"\n");
+    h.update(token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h.finalize());
+    out
+}
+
+/// A seal from its 64 hex digits (a host's `serve`).
+pub fn unhex32(s: &str) -> Option<[u8; 32]> {
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Compares two seals in constant time.
+fn same_seal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut d = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        d |= x ^ y;
+    }
+    std::hint::black_box(d) == 0
+}
+
 /// A game being announced on a waiting list: (profile id, profile).
 type Entry = (String, Vec<(String, String)>);
 
@@ -169,6 +238,13 @@ pub struct Casino {
     running: HashMap<String, String>,
     /// Room key -> (lower-case) names that lost the connection in it -> when.
     dropped: HashMap<String, HashMap<String, u64>>,
+    /// Seats given with a resume token: room key -> them (no name finds them, see `dropped`).
+    passes: HashMap<String, Vec<Pass>>,
+    /// Tokens each connection showed (crate::relay `resume`) as (room key, seal), while it lasts:
+    /// for a match the relay learns of only later (`adopt`), or a seat that waits only later.
+    claims: HashMap<ClientId, Vec<(String, [u8; 32])>>,
+    /// Started hosted matches: room key -> the connections sent there (only they get in).
+    sent: HashMap<String, HashSet<ClientId>>,
     /// Players sent into a hosted room (MATCHED_UP) who have not entered it yet: client -> room key.
     arriving: HashMap<ClientId, String>,
     /// Games with a password: room key -> its lock.
@@ -275,7 +351,14 @@ impl Casino {
     }
 
     pub fn join(&mut self, net: &Net, c: ClientId) {
-        let id = self.player_id(net.name(c));
+        let name = net.name(c).to_string();
+        let id = match self.seat_id(c) {
+            Some(id) => {
+                self.ids.insert(name, id); // and keeps it (see player_id)
+                id
+            }
+            None => self.player_id(&name),
+        };
         self.players.insert(c, Player { id, ..Default::default() });
         // The client starts its casino session once the room's server has spoken. Like a peer,
         // the server opens with a transport hello (ch 2: 00) and its keep-alive timeout.
@@ -289,10 +372,12 @@ impl Casino {
     /// A player keeps their id when they come back to the casino (after a match). The engine
     /// keys the casino's member map by it and only removes the current id on leave: a changed id
     /// leaves a stale entry holding the engine's own user object, which it deletes when the
-    /// connection drops, and then crashes.
+    /// connection drops, and then crashes. Not the id a seat given with a token keeps for its
+    /// player (`seat_id`): a stranger who logs in under that player's name gets another.
     fn player_id(&mut self, name: &str) -> u32 {
         if let Some(&id) = self.ids.get(name) {
-            if !self.players.values().any(|p| p.id == id) {
+            let kept = self.passes.values().flatten().any(|p| p.away.is_some() && p.pid == id);
+            if !kept && !self.players.values().any(|p| p.id == id) {
                 return id;
             }
         }
@@ -302,6 +387,15 @@ impl Casino {
         }
         self.ids.insert(name.to_string(), self.next_player_id);
         self.next_player_id
+    }
+
+    /// The casino id of the seat whose token this connection showed, while the seat waits and no
+    /// one has that id: a player going back under another name is the one the match knew.
+    fn seat_id(&self, c: ClientId) -> Option<u32> {
+        let pid = self.claims.get(&c)?.iter().find_map(|(key, s)| {
+            self.passes.get(key)?.iter().find(|p| p.away.is_some() && p.pid != 0 && same_seal(&p.seal, s)).map(|p| p.pid)
+        })?;
+        (!self.players.values().any(|p| p.id == pid)).then_some(pid)
     }
 
     pub fn leave(&mut self, net: &mut Net, c: ClientId) {
@@ -324,7 +418,7 @@ impl Casino {
             m.group.retain(|q| q.client != c);
             m.locked.remove(&c);
             let key = m.room.to_lowercase();
-            self.dropped_out(net, &key, &name);
+            self.dropped_out(net, &key, c, &name);
             let m = &self.matches[i];
             if m.group.is_empty() {
                 self.matches.remove(i);
@@ -336,7 +430,7 @@ impl Casino {
         if let Some(key) = self.arriving.remove(&c) {
             // on the way into its room (the engine leaves the casino first): entering it forgets
             // this, so it is not logged as a drop
-            if self.running.contains_key(&key) {
+            if self.running.contains_key(&key) && !self.pass_away(net.now, &key, c) {
                 self.dropped.entry(key).or_default().insert(name.to_lowercase(), net.now);
             }
             return true;
@@ -348,6 +442,10 @@ impl Casino {
     pub fn entering(&mut self, net: &Net, c: ClientId, key: &str) {
         if self.arriving.get(&c).is_some_and(|k| k == key) {
             self.arriving.remove(&c);
+        }
+        if let Some(p) = self.passes.get_mut(key).and_then(|ps| ps.iter_mut().find(|p| p.holder == Some(c))) {
+            p.away = None;
+            p.confirmed = true;
         }
         if let Some(m) = self.dropped.get_mut(key) {
             m.remove(&net.name(c).to_lowercase());
@@ -394,10 +492,148 @@ impl Casino {
         self.locks.get_mut(key).map(|l| &mut l.guesses)
     }
 
-    /// May this connection enter this room? A game with a password admits the players the casino
-    /// sent there, no one else.
+    /// May this connection enter this room? A game with a password, and any started hosted match,
+    /// admit the players the casino sent there, no one else (not one who knows a dropped player's
+    /// name and the room's).
     pub fn may_enter(&self, c: ClientId, key: &str) -> bool {
-        self.locks.get(key).is_none_or(|l| l.admitted.contains(&c))
+        if let Some(l) = self.locks.get(key) {
+            return l.admitted.contains(&c);
+        }
+        !self.running.contains_key(key) || self.sent.get(key).is_some_and(|s| s.contains(&c))
+    }
+
+    /// A connection shows a seat's token (crate::relay `resume`, `seal` its seal). Returns whether
+    /// it is the token of a seat in a match the relay knows, and that seat's connection if it is
+    /// still here and in the seat (the same player's: their game restarted) to be closed. A token
+    /// of a match the relay does not know is kept while the connection lasts (`adopt`); a wrong
+    /// one for a match it knows gives nothing and is not kept.
+    pub fn claim(&mut self, net: &Net, c: ClientId, key: &str, seal: [u8; 32]) -> (bool, Option<ClientId>) {
+        let pass = self.passes.get(key).and_then(|ps| ps.iter().find(|p| same_seal(&p.seal, &seal)));
+        if pass.is_none() && self.running.contains_key(key) {
+            return (false, None);
+        }
+        let old = pass.and_then(|p| p.holder.filter(|&o| o != c && p.away.is_none() && net.clients.contains_key(&o)));
+        let mine = pass.is_some();
+        let claims = self.claims.entry(c).or_default();
+        if claims.len() < CLAIMS_MAX && !claims.iter().any(|(k, s)| k == key && same_seal(s, &seal)) {
+            claims.push((key.to_string(), seal));
+        }
+        (mine, old)
+    }
+
+    /// A connection is gone: its claims go, and a seat it held waits for its player.
+    pub fn gone(&mut self, net: &Net, c: ClientId) {
+        self.claims.remove(&c);
+        for s in self.sent.values_mut() {
+            s.remove(&c);
+        }
+        for (key, ps) in &mut self.passes {
+            for p in ps.iter_mut().filter(|p| p.holder == Some(c) && p.away.is_none()) {
+                p.away = Some(net.now);
+                if !p.confirmed {
+                    self.dropped.entry(key.clone()).or_default().insert(p.name.to_lowercase(), net.now);
+                }
+            }
+        }
+    }
+
+    /// The seat this connection holds with a token in this match waits for its player now; false
+    /// if it holds none there (its seat goes by name).
+    fn pass_away(&mut self, now: u64, key: &str, c: ClientId) -> bool {
+        let Some(p) = self.passes.get_mut(key).and_then(|ps| ps.iter_mut().find(|p| p.holder == Some(c))) else { return false };
+        p.away.get_or_insert(now);
+        if !p.confirmed {
+            // its token may never have reached the game: the old way back (by name) as well
+            let name = p.name.to_lowercase();
+            self.dropped.entry(key.to_string()).or_default().insert(name, now);
+        }
+        true
+    }
+
+    /// Does this connection hold a seat given with a token (in it, on its way, or just left it)?
+    pub fn holds_pass(&self, c: ClientId) -> bool {
+        self.passes.values().flatten().any(|p| p.holder == Some(c))
+    }
+
+    /// Each player whose game keeps resume tokens gets one for their seat in this started match
+    /// (`seat`): with it they get the seat back under any name, and no one gets it by name.
+    fn give_passes(&mut self, net: &mut Net, key: &str, room: &str, group: &[Waiting]) {
+        for q in group {
+            if !net.resumes(q.client) {
+                continue;
+            }
+            let Some(token) = new_token() else { continue };
+            let name = net.name(q.client).to_string();
+            let seal = seal(key, &token);
+            let pid = self.players.get(&q.client).map_or(0, |p| p.id);
+            net.ctl(q.client, json!({"t": "seat", "room": room, "token": token}));
+            if let Some(cl) = net.clients.get_mut(&q.client) {
+                cl.seat = Some((key.to_string(), name.clone(), hex(&seal)));
+            }
+            self.passes.entry(key.to_string()).or_default().push(Pass { name, seal, holder: Some(q.client), away: None, pid, confirmed: false });
+        }
+    }
+
+    /// The seat waiting for this player whose token they showed, in a match its host serves: of
+    /// two, the one they dropped out of last. (room key, index in its passes.)
+    fn waiting_pass(&self, net: &Net, c: ClientId) -> Option<(String, usize)> {
+        let claims = self.claims.get(&c).map(Vec::as_slice).unwrap_or_default();
+        let mut best: Option<(u64, String, usize)> = None;
+        for (key, ps) in &self.passes {
+            let Some(room) = self.running.get(key) else { continue };
+            if !net.is_served(room) {
+                continue;
+            }
+            for (i, p) in ps.iter().enumerate() {
+                let Some(t) = p.away else { continue };
+                let late = self.rejoin_ms.is_some_and(|ms| net.now.saturating_sub(t) > ms);
+                // the seat's own connection (Back during the lock) or one that showed its token
+                let mine = p.holder == Some(c) || claims.iter().any(|(k, s)| k == key && same_seal(&p.seal, s));
+                if !late && mine && best.as_ref().is_none_or(|(bt, bk, _)| (t, key) > (*bt, bk)) {
+                    best = Some((t, key.clone(), i));
+                }
+            }
+        }
+        best.map(|(_, key, i)| (key, i))
+    }
+
+    /// Sends this player (out of Quick Match) back into that seat (`waiting_pass`). Not by name:
+    /// the host's engine knows the seat by its seal (crate::gameroom `announce`).
+    fn pass_back(&mut self, net: &mut Net, q: Waiting, key: &str, i: usize) {
+        let p = &mut self.passes.get_mut(key).unwrap()[i];
+        p.holder = Some(q.client);
+        p.away = None;
+        p.confirmed = true;
+        let seat = (key.to_string(), p.name.clone(), hex(&p.seal));
+        if let Some(m) = self.dropped.get_mut(key) {
+            m.remove(&p.name.to_lowercase()); // the by-name fallback of an unconfirmed seat ends
+        }
+        if let Some(cl) = net.clients.get_mut(&q.client) {
+            cl.seat = Some(seat);
+        }
+        self.withdraw(q.client);
+        let room = self.running[key].clone();
+        net.log(&format!("casino: {} goes back into {room} (its seat's token)", net.name(q.client)));
+        self.start_match(net, vec![q], room, true);
+    }
+
+    /// pass_back for every player waiting in Quick Match who showed a token: whether one went.
+    fn passes_back(&mut self, net: &mut Net) -> bool {
+        let waiting: Vec<Waiting> = self
+            .queue
+            .iter()
+            .chain(self.hosted.iter().flat_map(|h| h.seated.iter()))
+            .filter(|q| self.claims.contains_key(&q.client) || self.holds_pass(q.client))
+            .copied()
+            .collect();
+        let mut any = false;
+        for q in waiting {
+            if let Some((key, i)) = self.waiting_pass(net, q.client) {
+                self.pass_back(net, q, &key, i);
+                any = true;
+            }
+        }
+        any
     }
 
     /// The host's game came back on a new link (`serve` with its key): that link owns the game
@@ -413,7 +649,9 @@ impl Casino {
 
     /// A running match the relay did not know (it restarted, or its host came back after its
     /// players were sent away): the players whose seats its host holds go back in with Quick Match.
-    pub fn adopt(&mut self, net: &mut Net, key: &str, room: &str, held: &[&str], pw: Option<String>) {
+    /// A held seat with a seal (`seals`, a newer host's: it was given with a resume token) waits
+    /// for that token; the others go by name.
+    pub fn adopt(&mut self, net: &mut Net, key: &str, room: &str, held: &[&str], seals: &[(&str, [u8; 32])], pw: Option<String>) {
         net.log(&format!("casino: {room} is a running match (held: {})", held.join(", ")));
         self.running.insert(key.to_string(), room.to_string());
         if let Some(pw) = pw {
@@ -429,21 +667,40 @@ impl Casino {
             };
             self.locks.insert(key.to_string(), lock);
         }
-        let d = self.dropped.entry(key.to_string()).or_default();
         for n in held {
-            d.insert(n.to_lowercase(), net.now);
+            if let Some(&(_, seal)) = seals.iter().find(|(s, _)| s.eq_ignore_ascii_case(n)) {
+                let pass = Pass { name: n.to_string(), seal, holder: None, away: Some(net.now), pid: 0, confirmed: true };
+                self.passes.entry(key.to_string()).or_default().push(pass);
+            } else {
+                self.dropped.entry(key.to_string()).or_default().insert(n.to_lowercase(), net.now);
+            }
+        }
+        // players who showed one of those tokens before: their seat waits
+        let ps = self.passes.get(key).map(Vec::as_slice).unwrap_or_default();
+        for (&c, cl) in &self.claims {
+            if cl.iter().any(|(k, s)| k == key && ps.iter().any(|p| same_seal(&p.seal, s))) {
+                net.ctl(c, json!({"t": "resumed", "room": room}));
+            }
         }
         self.send_back(net, key);
         self.refresh(net);
     }
 
     /// Players who may go back into this match and wait in Quick Match (they came back while its
-    /// host was away; their game asks only once): into the match now.
+    /// host was away; their game asks only once): into the match now. Those with a token first.
     fn send_back(&mut self, net: &mut Net, key: &str) {
-        if self.locks.contains_key(key) {
-            return; // with its password: the way back is in their list (`choose`)
+        let resumed = self.passes_back(net);
+        if !self.names_back(net, key) && resumed {
+            self.matchmake(net); // the seats they leave may be someone else's
         }
-        let Some(names) = self.dropped.get(key) else { return };
+    }
+
+    /// send_back by name (older games): whether anyone waited for it.
+    fn names_back(&mut self, net: &mut Net, key: &str) -> bool {
+        if self.locks.contains_key(key) {
+            return false; // with its password: the way back is in their list (`choose`)
+        }
+        let Some(names) = self.dropped.get(key) else { return false };
         let back: Vec<Waiting> = self
             .queue
             .iter()
@@ -452,7 +709,7 @@ impl Casino {
             .copied()
             .collect();
         if back.is_empty() {
-            return;
+            return false;
         }
         for q in back {
             let name = net.name(q.client).to_string();
@@ -463,6 +720,7 @@ impl Casino {
             }
         }
         self.matchmake(net);
+        true
     }
 
     /// Takes a player out of Quick Match; returns the hosted game (room key) they were seated in,
@@ -665,9 +923,13 @@ impl Casino {
         for q in &h.seated {
             self.shown.remove(&q.client);
             self.declined.remove(&net.name(q.client).to_lowercase());
+            if let Some(cl) = net.clients.get_mut(&q.client) {
+                cl.seat = None; // a seal from an earlier match in a room of that name is not this one's
+            }
         }
         if net.is_served(&h.room) {
             self.running.insert(h.key.clone(), h.room.clone());
+            self.give_passes(net, &h.key, &h.room, &h.seated);
         }
         self.start_match(net, h.seated, h.room, true);
     }
@@ -685,6 +947,13 @@ impl Casino {
     pub fn game_over(&mut self, net: &mut Net, key: &str) {
         self.running.remove(key);
         self.dropped.remove(key);
+        self.passes.remove(key);
+        self.sent.remove(key);
+        for cl in net.clients.values_mut() {
+            if cl.seat.as_ref().is_some_and(|s| s.0 == key) {
+                cl.seat = None;
+            }
+        }
         self.locks.remove(key);
         self.arriving.retain(|_, k| k != key);
         if self.hosted.iter().any(|h| h.key == key) {
@@ -694,15 +963,23 @@ impl Casino {
     }
 
     /// A player's connection dropped while in a hosted match (not a normal leave): the next time
-    /// they ask for Quick Match they go back into it, the host's engine takes them in again.
-    pub fn dropped_out(&mut self, net: &Net, key: &str, name: &str) {
-        let Some(room) = self.running.get(key) else { return };
+    /// they ask for Quick Match they go back into it, the host's engine takes them in again. A seat
+    /// given with a resume token waits for its token instead (not for the name).
+    pub fn dropped_out(&mut self, net: &Net, key: &str, c: ClientId, name: &str) {
+        let Some(room) = self.running.get(key).cloned() else { return };
+        if self.pass_away(net.now, key, c) {
+            net.log(&format!("casino: {name} dropped out of {room} (may rejoin with its seat's token)"));
+            return;
+        }
         net.log(&format!("casino: {name} dropped out of {room} (may rejoin)"));
         self.dropped.entry(key.to_string()).or_default().insert(name.to_lowercase(), net.now);
     }
 
     /// A player left a hosted match the normal way (surrendered, match over): no rejoin.
-    pub fn left_game(&mut self, key: &str, name: &str) {
+    pub fn left_game(&mut self, key: &str, c: ClientId, name: &str) {
+        if let Some(ps) = self.passes.get_mut(key) {
+            ps.retain(|p| p.holder != Some(c));
+        }
         if let Some(m) = self.dropped.get_mut(key) {
             m.remove(&name.to_lowercase());
         }
@@ -995,6 +1272,9 @@ impl Casino {
         let Some(i) = self.matches.iter().rposition(|m| m.group.iter().any(|q| q.client == c)) else {
             return;
         };
+        for p in self.passes.values_mut().flatten().filter(|p| p.holder == Some(c)) {
+            p.confirmed = true; // the LOCK came after its `seat` on this connection
+        }
         let m = &mut self.matches[i];
         m.locked.insert(c);
         if m.group.iter().all(|q| m.locked.contains(&q.client)) {
@@ -1014,7 +1294,7 @@ impl Casino {
             net.log(&format!("casino: the host of {room} is gone: its players are sent away"));
             for q in &group {
                 let name = net.name(q.client).to_string();
-                self.dropped_out(net, &key, &name);
+                self.dropped_out(net, &key, q.client, &name);
                 net.close_later(q.client, 4003, "host gone");
             }
             return;
@@ -1030,6 +1310,7 @@ impl Casino {
         for (i, q) in group.iter().enumerate() {
             if m.hosted {
                 self.arriving.insert(q.client, key.clone());
+                self.sent.entry(key.clone()).or_default().insert(q.client);
                 if let Some(l) = self.locks.get_mut(&key) {
                     l.admitted.insert(q.client);
                 }
@@ -1152,6 +1433,15 @@ impl Casino {
                 }
                 self.withdraw(c);
                 self.left_launch(net, c); // asked again before getting there: the way back below
+                if let Some((key, i)) = self.waiting_pass(net, c) {
+                    // a seat given with a token waits for them: back into it (whatever their name)
+                    respond(net, c, 9, 0, ch, |w| {
+                        w.u8(0);
+                    });
+                    self.pass_back(net, Waiting { client: c, ch }, &key, i);
+                    self.matchmake(net);
+                    return Ok(());
+                }
                 let name = net.name(c).to_string();
                 if let Some(back) = self.rejoin_room(net, &name) {
                     respond(net, c, 9, 0, ch, |w| {
