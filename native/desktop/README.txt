@@ -80,9 +80,12 @@ MULTIPLAYER (2-4 players over the internet, on a LAN or on one PC; nothing to se
   host keeps their place for as long as the match runs (their turns time out
   meanwhile): that player starts the game again with the same name and
   chooses Quick Match. They go back into the same match, with the
-  same colour, hero and board (in a game with a password: choose YOUR SEAT
-  in the list and type the password). (If the host quits, the match ends for
-  everyone.)
+  same colour, hero and board, also in a game with a password. The game
+  keeps a secret for that seat in revived.ini (resume_<name>=, never share
+  it): only it gives the seat back, not the name alone. (With an older
+  server, or an older game: by the name; in a game with a password choose
+  YOUR SEAT in the list and type the password.) (If the host quits, the
+  match ends for everyone.)
   To try it alone on one PC, start the game several times (the second one
   with another name: ResetGeneration --nickname=Bob).
 

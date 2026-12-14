@@ -201,6 +201,7 @@ struct rt_link {
     int ended;                  /* shut down: reads end (they look every 100 ms); atomic */
     pthread_mutex_t tls_lock;
     tls_conn *tls;              /* NULL for ws:// */
+    int fell_back;              /* a wss:// address, connected by ws:// (conn_open_any) */
 };
 
 static int has_ended(rt_link *l) { return __atomic_load_n(&l->ended, __ATOMIC_ACQUIRE); }
@@ -531,8 +532,10 @@ static void *writer(void *arg) {
 rt_link *link_open(const char *url, const char *who) {
     url_parts u;
     if (!parse_url(url, &u)) { host_log("%s: not a relay address: %s", who, url); return NULL; }
+    int tls = u.tls;
     rt_link *l = conn_open_any(&u, CONNECT_TIMEOUT_MS, who);
     if (!l) return NULL;
+    l->fell_back = tls && !u.tls;
     char req[600], resp[1024];
     snprintf(req, sizeof req,
              "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -565,6 +568,8 @@ rt_link *link_open(const char *url, const char *who) {
 }
 
 void link_ref(rt_link *l) { __atomic_add_fetch(&l->refs, 1, __ATOMIC_SEQ_CST); }
+
+int link_fell_back(rt_link *l) { return l->fell_back; }
 
 void link_release(rt_link *l) {
     if (!l || __atomic_sub_fetch(&l->refs, 1, __ATOMIC_SEQ_CST) != 0) return;

@@ -179,3 +179,29 @@ pub extern "C" fn link_close(l: *mut c_void) {
         let _ = k.ws.close_with_code(1000);
     });
 }
+
+/// Ends every link when the page goes away: closed, navigated elsewhere, or put into the
+/// back/forward cache, where Chrome keeps a frozen page's WebSockets open (the relay and the
+/// match's host then saw no drop until the cache let the page go). Now they see the drop at once:
+/// the host holds the seat, and the player comes back with its resume token. A page restored from
+/// that cache finds its links closed, as after a lost network.
+pub fn close_on_pagehide() -> Result<(), JsValue> {
+    let f = Closure::<dyn FnMut()>::new(|| {
+        LINKS.with(|m| {
+            for k in m.borrow().values().filter(|k| k.state.get() != CLOSED) {
+                k.state.set(CLOSED);
+                let _ = k.ws.close();
+            }
+        })
+    });
+    let w = web_sys::window().ok_or("no window")?;
+    w.add_event_listener_with_callback("pagehide", f.as_ref().unchecked_ref())?;
+    f.forget();
+    Ok(())
+}
+
+/// The browser connects to the address as given (it never falls back from wss:// to ws://).
+#[no_mangle]
+pub extern "C" fn link_fell_back(_l: *mut c_void) -> c_int {
+    0
+}

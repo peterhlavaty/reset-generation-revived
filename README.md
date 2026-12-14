@@ -116,10 +116,14 @@ presses F5 (HOST) again and the others choose *Play Again*.
   host's PC (*More info → Run anyway* again) and answer *Yes* when Windows asks for
   administrator rights. A Linux or Mac host with a firewall must allow TCP and UDP port 8787
   from the local network. The browser version plays over the internet only.
-* **If your game crashes during a match,** start it again with the same name and choose Quick
-  Match: you return to your seat, for as long as the match runs. In a game with a password the
-  list shows *YOUR SEAT*: choose it and type the password. (Not for the host: if the host's game
-  ends, so does the match.)
+* **If your game crashes or loses its connection during a match,** start it again on the same
+  device (in the browser: the same browser) with the same name and choose Quick Match: you return
+  to your seat for as long as the match runs, also in a game with a password, and also when the
+  server gives you another name (`Bob2`: someone took yours meanwhile). The game keeps a secret
+  for your seat (in `revived.ini`, in the browser in its storage), so no one gets your seat by
+  taking your name. With an older server or an older version of the game it goes by your name:
+  in a game with a password the list shows *YOUR SEAT*: choose it and type the password. (Not for
+  the host: if the host's game ends, so does the match.)
 * **Passwords** work only with this version on both sides and on the server: older versions of
   the game do not see games with a password. If the host sees *THE SERVER CANNOT KEEP A
   PASSWORD*, the server is older: host without one. Wrong guesses are slowed down, so a password

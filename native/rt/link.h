@@ -27,6 +27,10 @@ int link_read(rt_link *l, uint8_t *buf, size_t cap, size_t *len);
  * would have to wait for that (no caller needs it). Every link from link_open is closed before
  * its last release (its writer runs until then). */
 void link_close(rt_link *l);
+/* 1 when a wss:// address fell back to plain ws:// (link.c: port 80, when TLS fails): what goes
+ * over the link can be read on the way, and anyone on the path can cause the fallback (by
+ * blocking 443), so net.c sends no resume token over it. The browser never falls back. */
+int link_fell_back(rt_link *l);
 
 /* The browser build has one thread (RT_NO_THREADS): its links (the page's WebSocket,
  * native/web/src/link.rs) never block. link_open returns at once and connects in the background;

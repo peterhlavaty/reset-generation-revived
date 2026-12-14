@@ -1718,23 +1718,30 @@ static char cfg_server[200] = "auto", cfg_nick[32];
 static char cfg_pw[16];                /* the hosted games' password ("" none), as rg_host_password keeps it */
 static int cfg_players = 2;
 static int cfg_net_debug;              /* net_debug=1: RT_NET_DEBUG (an app has no environment to set it in) */
+static char cfg_resume[1600];          /* the resume tokens (engine.h rg_net_resume): a secret, like the password */
+static int cfg_resume_gen;             /* rg_net_resume's number when cfg_resume was saved */
 
 static void save_config(void) {
-    char path[600];
+    /* written beside it and renamed over it: a kill while writing (the resume tokens are saved when
+     * a match starts) leaves the old file, not half of one */
+    char path[600], tmp[610];
     snprintf(path, sizeof path, "%s/../revived.ini", data_dir);
-    FILE *f = fopen(path, "w");
+    snprintf(tmp, sizeof tmp, "%s.new", path);
+    FILE *f = fopen(tmp, "w");
     if (f) {
-        fprintf(f, "server=%s\nnickname=%s\nhost_players=%d\nhost_password=%s\n%s", cfg_server, cfg_nick, cfg_players, cfg_pw,
-                cfg_net_debug ? "net_debug=1\n" : "");
-        fclose(f);
+        fprintf(f, "server=%s\nnickname=%s\nhost_players=%d\nhost_password=%s\nresume=%s\n%s", cfg_server, cfg_nick, cfg_players, cfg_pw,
+                cfg_resume, cfg_net_debug ? "net_debug=1\n" : "");
+        if (fclose(f) == 0) rename(tmp, path);
+        else unlink(tmp);
     }
 }
 
 static void read_config(void) {
     /* files/../revived.ini: server=auto|online|lan|ws://host:port/ws, nickname=Name, host_players=2..4,
      * host_password=LETTERS (the hosted games' password, empty none: the app's own storage),
-     * net_debug=1 (network traces in the log) */
-    char path[600], line[256], *server = cfg_server, *nick = cfg_nick;
+     * resume=… (the way back into a match after a restart: rg_net_set_resume), net_debug=1
+     * (network traces in the log) */
+    char path[600], line[1700], *server = cfg_server, *nick = cfg_nick;
     snprintf(path, sizeof path, "%s/../revived.ini", data_dir);
     FILE *f = fopen(path, "r");
     while (f && fgets(line, sizeof line, f)) {
@@ -1743,6 +1750,7 @@ static void read_config(void) {
         if (!strncmp(line, "nickname=", 9)) snprintf(nick, sizeof cfg_nick, "%s", line + 9);
         if (!strncmp(line, "host_players=", 13)) cfg_players = atoi(line + 13);
         if (!strncmp(line, "host_password=", 14)) snprintf(cfg_pw, sizeof cfg_pw, "%s", line + 14);
+        if (!strncmp(line, "resume=", 7)) snprintf(cfg_resume, sizeof cfg_resume, "%s", line + 7);
         if (!strcmp(line, "net_debug=1")) { cfg_net_debug = 1; setenv("RT_NET_DEBUG", "1", 1); }
     }
     if (f) fclose(f);
@@ -1752,6 +1760,8 @@ static void read_config(void) {
         save_config();
     }
     rg_net_configure(server, nick);
+    rg_net_set_resume(cfg_resume);
+    cfg_resume_gen = rg_net_resume(cfg_resume, sizeof cfg_resume);   /* as the game keeps them (old ones gone) */
     rg_host_configure(cfg_players, -2);
     rg_host_set_password(cfg_pw);
     snprintf(cfg_pw, sizeof cfg_pw, "%s", rg_host_password());   /* as the game keeps it */
@@ -1842,6 +1852,10 @@ void android_main(struct android_app *app) {
             if (rg_host_players() != cfg_players) { cfg_players = rg_host_players(); save_config(); }
             if (strcmp(rg_host_password(), cfg_pw)) {   /* the picker's PASSWORD row */
                 snprintf(cfg_pw, sizeof cfg_pw, "%s", rg_host_password());
+                save_config();
+            }
+            if (rg_net_resume(NULL, 0) != cfg_resume_gen) {   /* a match gave us a resume token, or one ended */
+                cfg_resume_gen = rg_net_resume(cfg_resume, sizeof cfg_resume);
                 save_config();
             }
             uint64_t t1 = mono_ms();

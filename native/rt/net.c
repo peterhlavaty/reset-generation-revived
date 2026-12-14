@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #ifdef _WIN32
@@ -115,6 +116,123 @@ static int json_str(const char *j, const char *key, char *out, size_t n) {
     return 1;
 }
 
+/* ------------------------------------------------------------------ resume tokens
+ * A relay that gives them ("resume":true in its welcome) sends a secret token with our seat when a
+ * hosted match starts ("seat"). Shown again after a crash, a restart or a lost connection
+ * ("resume", right after the welcome), it takes us back into that seat whatever our name now
+ * (Quick Match sends us there). Kept per relay (its URL: no other relay ever sees a token) for
+ * RESUME_SECS; the frontend stores them (rg_net_resume, rg_net_set_resume: engine.h). A token is
+ * a secret like a password: never logged. */
+#define RESUME_KEEP 4
+#define RESUME_SECS (12 * 3600)
+typedef struct { unsigned long at; char room[72], token[33], url[256]; } resume_ent;
+static resume_ent resumes[RESUME_KEEP];  /* oldest first (guarded by lock) */
+static int nresumes, resume_gen;          /* resume_gen: + 1 at each change */
+
+static int resume_token_ok(const char *t) {   /* 32 lower-case hex digits, as the relay gives them */
+    int i = 0;
+    while ((t[i] >= '0' && t[i] <= '9') || (t[i] >= 'a' && t[i] <= 'f')) i++;
+    return i == 32 && !t[i];
+}
+static int resume_field_ok(const char *s, const char *bad) {   /* printable ASCII without `bad` */
+    if (!*s) return 0;
+    for (; *s; s++) if ((unsigned char)*s < 0x20 || (unsigned char)*s > 0x7e || strchr(bad, *s)) return 0;
+    return 1;
+}
+static void resume_prune(unsigned long now) {   /* lock held: drops expired entries */
+    int k = 0;
+    for (int i = 0; i < nresumes; i++)
+        if (resumes[i].at <= now && now - resumes[i].at < RESUME_SECS) resumes[k++] = resumes[i];
+    if (k != nresumes) { memset(resumes + k, 0, (size_t)(nresumes - k) * sizeof *resumes); nresumes = k; resume_gen++; }
+}
+static void resume_forget(const char *url, const char *room) {   /* lock held */
+    int k = 0;
+    for (int i = 0; i < nresumes; i++)
+        if (strcmp(resumes[i].url, url) || strcasecmp(resumes[i].room, room)) resumes[k++] = resumes[i];
+    if (k != nresumes) { memset(resumes + k, 0, (size_t)(nresumes - k) * sizeof *resumes); nresumes = k; resume_gen++; }
+}
+static int resume_add(unsigned long at, const char *room, const char *token, const char *url) {   /* lock held */
+    if (!resume_token_ok(token) || !resume_field_ok(room, ",;\"\\#") || strlen(room) >= sizeof resumes[0].room ||
+        !resume_field_ok(url, ";\"\\#") || strlen(url) >= sizeof resumes[0].url) return 0;
+    resume_forget(url, room);
+    if (nresumes == RESUME_KEEP) { memmove(resumes, resumes + 1, (RESUME_KEEP - 1) * sizeof *resumes); nresumes--; }
+    resume_ent *e = &resumes[nresumes++];
+    e->at = at;
+    snprintf(e->room, sizeof e->room, "%s", room);
+    snprintf(e->token, sizeof e->token, "%s", token);
+    snprintf(e->url, sizeof e->url, "%s", url);
+    resume_gen++;
+    return 1;
+}
+
+/* "<unix time>,<room>,<token>,<relay url>" entries joined by ';', as rg_net_resume gives them */
+void rg_net_set_resume(const char *list) {
+    pthread_mutex_lock(&lock);
+    memset(resumes, 0, sizeof resumes);
+    nresumes = 0;
+    for (const char *p = list ? list : ""; *p;) {
+        const char *end = strchr(p, ';');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        char e[400], *a, *b, *c;
+        if (len < sizeof e) {
+            memcpy(e, p, len);
+            e[len] = 0;
+            if ((a = strchr(e, ',')) && (b = strchr(a + 1, ',')) && (c = strchr(b + 1, ','))) {
+                *a = *b = *c = 0;
+                resume_add(strtoul(e, NULL, 10), a + 1, b + 1, c + 1);
+            }
+            memset(e, 0, sizeof e);
+        }
+        p += len + (end != NULL);
+    }
+    resume_prune((unsigned long)time(NULL));
+    pthread_mutex_unlock(&lock);
+}
+
+int rg_net_resume(char *out, int n) {
+    pthread_mutex_lock(&lock);
+    int gen = resume_gen;
+    if (out && n > 0) {
+        size_t len = 0;
+        out[0] = 0;
+        for (int i = 0; i < nresumes; i++) {
+            const resume_ent *e = &resumes[i];
+            int w = snprintf(out + len, (size_t)n - len, "%s%lu,%s,%s,%s", i ? ";" : "", e->at, e->room, e->token, e->url);
+            if (w < 0 || (size_t)w >= (size_t)n - len) { out[len] = 0; break; }   /* the ones that fit */
+            len += (size_t)w;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    return gen;
+}
+
+/* After a welcome that takes them: our tokens for this relay, before the engine's first request
+ * (a wrong or old one gets no answer) */
+static void resume_send(void) {
+    resume_ent mine[RESUME_KEEP];
+    char json[160];
+    int n = 0;
+    pthread_mutex_lock(&lock);
+    resume_prune((unsigned long)time(NULL));
+    for (int i = 0; i < nresumes; i++) if (!strcmp(resumes[i].url, ws_url)) mine[n++] = resumes[i];
+    pthread_mutex_unlock(&lock);
+    for (int i = 0; i < n; i++) {
+        snprintf(json, sizeof json, "{\"t\":\"resume\",\"room\":\"%s\",\"token\":\"%s\"}", mine[i].room, mine[i].token);
+        ws_send(1, json, strlen(json));
+    }
+    memset(json, 0, sizeof json);
+    memset(mine, 0, sizeof mine);
+}
+
+/* The login (pick, lock: lobby.c; resume: resume tokens). No tokens over a wss:// address that
+   fell back to plain ws:// (link_fell_back): the seat then goes by name, as with an older relay. */
+static int resume_ok;             /* this link takes and shows tokens */
+static void hello_json(char *json, size_t n) {
+    resume_ok = !link_fell_back(ws);
+    snprintf(json, n, "{\"t\":\"hello\",\"v\":1,\"name\":\"%s\",\"pick\":true,\"lock\":true%s}", nickname,
+             resume_ok ? ",\"resume\":true" : "");
+}
+
 static void on_disconnect(int gen) {
     rg_lobby_lost(gen);
     pthread_mutex_lock(&lock);
@@ -151,6 +269,26 @@ static void on_frame(int gen, int op, const uint8_t *msg, size_t len) {
         json_str((const char *)msg, "t", t, sizeof t);
         if (!strcmp(t, "pong") || !strcmp(t, "peer_joined") || !strcmp(t, "peer_left")) return;
         if (!strcmp(t, "games") || !strcmp(t, "pick_refused")) { rg_lobby_message(gen, (const char *)msg); return; }   /* Quick Match: lobby.c */
+        if (!strcmp(t, "seat") || !strcmp(t, "resumed")) {   /* resume tokens: never a reply, never logged */
+            char r[72], tok[40];
+            json_str((const char *)msg, "room", r, sizeof r);
+            json_str((const char *)msg, "token", tok, sizeof tok);
+            pthread_mutex_lock(&lock);
+            int kept = t[0] == 's' && resume_add((unsigned long)time(NULL), r, tok, ws_url);
+            pthread_mutex_unlock(&lock);
+            memset(tok, 0, sizeof tok);
+            if (t[0] == 's') host_log("net: our seat in %s comes with a resume token%s", r, kept ? "" : " (not kept)");
+            else host_log("net: our seat in %s waits for us", r);
+            return;
+        }
+        if (!strcmp(t, "left")) {                    /* left the normal way: no way back into that room */
+            char r[72];
+            if (json_str((const char *)msg, "room", r, sizeof r)) {
+                pthread_mutex_lock(&lock);
+                resume_forget(ws_url, r);
+                pthread_mutex_unlock(&lock);
+            }
+        }
         pthread_mutex_lock(&lock);
         if (!strcmp(t, "joined") && entering[0]) {   /* before the packets behind it */
             snprintf(room, sizeof room, "%s", entering);
@@ -314,8 +452,8 @@ static void do_login(void) {
     if (logged_in && ws) { credentials_ok = 1; add_event(mk(E_LOGIN_DONE, 0, NULL, NULL, 0)); login_in_progress = 0; return; }
     if (!nickname[0]) snprintf(nickname, sizeof nickname, "Player%04d", rand() % 9000 + 1000);
     if (!ws_connect()) { err_state = 3; login_in_progress = 0; return; }
-    char json[120], out[512];
-    snprintf(json, sizeof json, "{\"t\":\"hello\",\"v\":1,\"name\":\"%s\",\"pick\":true,\"lock\":true}", nickname);   /* pick, lock: lobby.c */
+    char json[160], out[512];
+    hello_json(json, sizeof json);
     if (!request(json, "welcome", out, sizeof out)) {
         host_log("net: login rejected: %s", out);
         ws_close();
@@ -326,6 +464,7 @@ static void do_login(void) {
     char name[32];
     json_str(out, "name", name, sizeof name);
     host_log("net: logged in to %s as %s", ws_url, name);
+    if (resume_ok && strstr(out, "\"resume\":true")) resume_send();   /* before the engine's first request */
     pthread_mutex_lock(&lock);
     logged_in = 1;
     credentials_ok = 1;
@@ -445,7 +584,7 @@ static void pump_link(void) {
 }
 
 static int step_login(void) {   /* 1 when done */
-    char json[120];
+    char json[160];
     switch (stage) {
     case 0:
         login_in_progress = 1;
@@ -459,7 +598,7 @@ static int step_login(void) {   /* 1 when done */
         int s = link_state(ws);
         if (s == 0 && !due(wait_until)) return 0;
         if (s != 1) { host_log("net: cannot connect to %s", ws_url); ws_close(); err_state = 3; login_in_progress = 0; return 1; }
-        snprintf(json, sizeof json, "{\"t\":\"hello\",\"v\":1,\"name\":\"%s\",\"pick\":true,\"lock\":true}", nickname);   /* pick, lock: lobby.c */
+        hello_json(json, sizeof json);
         req_start(json, "welcome");
         stage = 2;
         return 0;
@@ -477,6 +616,7 @@ static int step_login(void) {   /* 1 when done */
         char name[32];
         json_str(want_reply, "name", name, sizeof name);
         host_log("net: logged in to %s as %s", ws_url, name);
+        if (resume_ok && strstr(want_reply, "\"resume\":true")) resume_send();   /* before the engine's first request */
         logged_in = 1;
         credentials_ok = 1;
         add_event(mk(E_LOGIN_DONE, 0, NULL, NULL, 0));

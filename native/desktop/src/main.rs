@@ -36,6 +36,8 @@ extern "C" {
     fn rg_host_set_password(pw: *const c_char);
     fn rg_host_password() -> *const c_char;
     fn rg_set_relay_starter(f: extern "C" fn(*const c_char) -> *const c_char);
+    fn rg_net_set_resume(list: *const c_char);
+    fn rg_net_resume(out: *mut c_char, n: c_int) -> c_int;
 }
 
 fn cstr(s: &str) -> CString {
@@ -45,6 +47,15 @@ fn cstr(s: &str) -> CString {
 /// The hosted games' password as the game keeps it (the picker's PASSWORD row), to remember it.
 fn host_password() -> String {
     unsafe { std::ffi::CStr::from_ptr(rg_host_password()) }.to_string_lossy().into_owned()
+}
+
+/// The resume tokens as the game keeps them (engine.h; secrets: they only ever go to revived.ini)
+/// and the number that changes with them.
+fn net_resume() -> (c_int, String) {
+    let mut buf = vec![0u8; 2048];
+    let generation = unsafe { rg_net_resume(buf.as_mut_ptr().cast(), buf.len() as c_int) };
+    buf.truncate(buf.iter().position(|&b| b == 0).unwrap_or(0));
+    (generation, String::from_utf8_lossy(&buf).into_owned())
 }
 
 /// revived.ini next to the executable (written with defaults on the first start), overridden by
@@ -71,7 +82,6 @@ struct Config {
 
 impl Config {
     fn load(dir: &Path) -> Config {
-        let path = dir.join("revived.ini");
         let mut c = Config {
             server: "auto".into(),
             nickname: String::new(),
@@ -85,16 +95,16 @@ impl Config {
             window_pos: (None, None),
             log: String::new(),
         };
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let text = Self::text(dir).unwrap_or_default();
         c.apply(text.lines());
         if c.nickname.is_empty() {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(7);
             c.nickname = format!("Player{}", 1000 + t % 9000);
         }
         if text.is_empty() {
-            let _ = std::fs::write(
-                &path,
-                format!(
+            Self::first(
+                dir,
+                &format!(
                     "# Reset Generation\n\
                      # server: auto (a game hosted on this network, else the public server; hosting\n\
                      # without internet runs a LAN server in this game), online, lan, or ws://HOST:PORT/ws\n\
@@ -166,10 +176,47 @@ impl Config {
         HEROES.iter().position(|n| *n == h).or_else(|| h.parse().ok().filter(|i| *i < 10)).map_or(-2, |i| i as c_int)
     }
 
-    /// Sets `key=value` in revived.ini (replacing the line, or appending it).
+    /// revived.ini's text, read under a shared lock: another game may be saving to it (`save`),
+    /// and Windows refuses to read a locked file. None if there is none.
+    fn text(dir: &Path) -> Option<String> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(dir.join("revived.ini")).ok()?;
+        let _ = f.lock_shared();
+        let mut text = String::new();
+        f.read_to_string(&mut text).ok()?;
+        Some(text)
+    }
+
+    /// Writes the first revived.ini, under `save`'s lock, unless another game started from this
+    /// folder wrote one meanwhile.
+    fn first(dir: &Path, text: &str) {
+        use std::io::{Read, Write};
+        let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("revived.ini")) else { return };
+        let _ = f.lock(); // released when f closes
+        let mut had = String::new();
+        if f.read_to_string(&mut had).is_ok() && had.is_empty() {
+            let _ = f.write_all(text.as_bytes());
+        }
+    }
+
+    /// A value of revived.ini as written there (`resume_<nickname>`: not a setting, no `--` form).
+    fn value(dir: &Path, key: &str) -> String {
+        let text = Self::text(dir).unwrap_or_default();
+        text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map_or(String::new(), |(_, v)| v.trim().to_string())
+    }
+
+    /// Sets `key=value` in revived.ini (replacing the line, or appending it). The file stays locked
+    /// from the read to the write: games started from one folder (`cargo x lan-test`) share it and
+    /// save their resume tokens at the same moment (a match starts).
     fn save(dir: &Path, key: &str, value: &str) {
+        use std::io::{Read, Seek, Write};
         let path = dir.join("revived.ini");
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let Ok(mut f) = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path) else { return };
+        let _ = f.lock(); // released when f closes
+        let mut text = String::new();
+        if f.read_to_string(&mut text).is_err() {
+            return; // not text: left as it is
+        }
         let line = format!("{key}={value}");
         let mut found = false;
         let mut out: Vec<String> = text
@@ -179,7 +226,7 @@ impl Config {
         if !found {
             out.push(line);
         }
-        let _ = std::fs::write(&path, out.join("\n") + "\n");
+        let _ = f.set_len(0).and_then(|_| f.rewind()).and_then(|_| f.write_all((out.join("\n") + "\n").as_bytes()));
     }
 
     fn scale(&self) -> Scale {
@@ -534,6 +581,11 @@ fn main() {
         rg_net_configure(cstr(&cfg.server).as_ptr(), cstr(&cfg.nickname).as_ptr());
         rg_set_relay_starter(lan::start_relay);
     }
+    // the way back into a match after a crash or a restart: kept per nickname (games started from
+    // one folder share revived.ini under different nicknames, and must not take each other's seats)
+    let resume_key = format!("resume_{}", cfg.nickname.to_ascii_lowercase());
+    unsafe { rg_net_set_resume(cstr(&Config::value(&exe_dir, &resume_key)).as_ptr()) };
+    let mut resume_gen = unsafe { rg_net_resume(std::ptr::null_mut(), 0) };
 
     // The engine's file API is ANSI and gets its home directory as given: run from inside it with
     // a relative path, so a game folder with non-ASCII characters works too.
@@ -603,6 +655,11 @@ fn main() {
         if pw != password {
             Config::save(&exe_dir, "host_password", &pw);
             password = pw;
+        }
+        if unsafe { rg_net_resume(std::ptr::null_mut(), 0) } != resume_gen {
+            let (generation, list) = net_resume();
+            Config::save(&exe_dir, &resume_key, &list);
+            resume_gen = generation;
         }
         let alt = win.is_key_down(Key::LeftAlt) || win.is_key_down(Key::RightAlt) || platform::alt_down();
         let mut pressed = win.get_keys_pressed(KeyRepeat::No);

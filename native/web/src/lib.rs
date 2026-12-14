@@ -38,6 +38,8 @@ extern "C" {
     fn rg_net_configure(server: *const c_char, nick: *const c_char);
     fn rg_host_set_password(pw: *const c_char);
     fn rg_host_password() -> *const c_char;
+    fn rg_net_set_resume(list: *const c_char);
+    fn rg_net_resume(out: *mut c_char, n: c_int) -> c_int;
 }
 
 struct Game {
@@ -59,6 +61,9 @@ struct Game {
 
 thread_local! {
     static GAME_STATE: RefCell<Option<Game>> = const { RefCell::new(None) };
+    /// localStorage's key for this player's resume tokens (`rg-resume-<name>`: tabs playing under
+    /// other names must not take each other's seats) and rg_net_resume's number when kept there
+    static RESUME_KEPT: RefCell<(String, c_int)> = const { RefCell::new((String::new(), -1)) };
 }
 
 fn window() -> web_sys::Window {
@@ -172,6 +177,7 @@ async fn run() -> Result<(), JsValue> {
     });
     status("");
     input(&doc)?;
+    link::close_on_pagehide()?;
     animate();
     Ok(())
 }
@@ -198,6 +204,12 @@ fn online(doc: &web_sys::Document) -> Result<(), JsValue> {
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let server = c(if server.is_empty() { "online" } else { &server });
     unsafe { rg_net_configure(server.as_ptr(), c(&nick).as_ptr()) };
+    // the way back into a match after a reload or a crash (engine.h rg_net_resume); kept again at
+    // the first frame (without the expired ones)
+    let key = format!("{RESUME}{}", nick.to_ascii_lowercase());
+    let tokens = storage.as_ref().and_then(|s| s.get_item(&key).ok().flatten()).unwrap_or_default();
+    unsafe { rg_net_set_resume(c(&tokens).as_ptr()) };
+    RESUME_KEPT.with(|k| *k.borrow_mut() = (key, -1));
     let Some(field) = doc.get_element_by_id("nick").and_then(|e| e.dyn_into::<HtmlInputElement>().ok()) else { return Ok(()) };
     field.set_value(&nick);
     let f = field.clone();
@@ -210,6 +222,14 @@ fn online(doc: &web_sys::Document) -> Result<(), JsValue> {
         if let Some(s) = window().local_storage().ok().flatten() {
             let _ = s.set_item(NICK, &nick);
         }
+        RESUME_KEPT.with(|k| {
+            // the tokens go with the player: kept under the new name at the next frame
+            let mut k = k.borrow_mut();
+            if let Some(s) = window().local_storage().ok().flatten() {
+                let _ = s.remove_item(&k.0);
+            }
+            *k = (format!("{RESUME}{}", nick.to_ascii_lowercase()), -1);
+        });
         let n = CString::new(nick).unwrap_or_default();
         unsafe { rg_net_configure(std::ptr::null(), n.as_ptr()) }; // for the next login
     });
@@ -228,6 +248,27 @@ fn online(doc: &web_sys::Document) -> Result<(), JsValue> {
 
 const NICK: &str = "rg-nick";
 const HOST_PW: &str = "rg-host-password";
+const RESUME: &str = "rg-resume-";
+
+/// Keeps the resume tokens in localStorage when they changed (a secret, like the password: only
+/// ever stored there).
+fn remember_resume() {
+    let now = unsafe { rg_net_resume(std::ptr::null_mut(), 0) };
+    RESUME_KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        if now == k.1 {
+            return;
+        }
+        let mut buf = vec![0u8; 2048];
+        let generation = unsafe { rg_net_resume(buf.as_mut_ptr().cast(), buf.len() as c_int) };
+        buf.truncate(buf.iter().position(|&b| b == 0).unwrap_or(0));
+        let list = String::from_utf8_lossy(&buf);
+        if let Some(s) = window().local_storage().ok().flatten() {
+            let _ = if list.is_empty() { s.remove_item(&k.0) } else { s.set_item(&k.0, &list) };
+        }
+        k.1 = generation;
+    });
+}
 
 /// The hosted games' password as the game keeps it ("" none).
 fn host_password() -> String {
@@ -489,6 +530,7 @@ fn frame(g: &mut Game, now: f64) -> bool {
     }
     if ticks > 0 {
         remember_host_password(g);
+        remember_resume();
         show(g);
     }
     sound(g, now);

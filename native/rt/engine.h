@@ -78,6 +78,15 @@ void rg_advance_ms(uint32_t ms);
  * public relay (server/, deployed with `cargo x deploy`). */
 #define RG_ONLINE_SERVER "wss://resetgeneration.rustyapps.com/ws"
 void rg_net_configure(const char *server_url, const char *nickname);
+/* Resume tokens: the way back into a hosted match's seat after a crash, a restart or a lost
+ * connection, whatever the nickname then (docs/MULTIPLAYER.md, "Resume tokens"). The host keeps
+ * them across runs like a password (they are secrets: never log or show them): rg_net_set_resume
+ * after rg_net_configure with what it stored, then store rg_net_resume's text whenever the number
+ * it returns changes (out NULL: only that number). Entries "<unix time>,<room>,<token>,<relay url>"
+ * joined by ';' (at most 4, kept 12 hours; ASCII without '#', '"' or '\'); a list that does not
+ * fit in n keeps the entries that do. */
+void rg_net_set_resume(const char *list);
+int rg_net_resume(char *out, int n);
 
 /* Hosting a game: this player's engine runs the match (and plays in it); the others join with
  * Quick Match. F5 (keycode 116 to rg_key) or rg_host_request() in the main menu opens a

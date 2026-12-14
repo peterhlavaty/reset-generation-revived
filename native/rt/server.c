@@ -85,6 +85,7 @@ static char host_pw_given[64];           /* a password given that is not one (""
 static int game_pw_bad;                  /* the hosted game was to have that one: it is not offered */
 static int picker_row, pw_prompt;        /* the picker's row (0 players, 1 password); its prompt is open */
 static int relay_locks = -1;             /* the relay's welcome: 1 keeps passwords, 0 an older relay, -1 not yet */
+static int relay_resume = -1;            /* the relay's welcome: 1 gives resume tokens (seats have seals), 0 older, -1 not yet */
 static int pw_blocked;                   /* not offered: this relay cannot keep the game's password */
 
 /* ------------------------------------------------------------------ randomness */
@@ -199,16 +200,20 @@ static int json_int(const char *j, const char *key, int dflt) {
  * key). A running match is served again without "players": that is what lists a game as waiting
  * (on relays of every version); "running" tells a newer relay that its players were in a match. */
 static int held_names(char *out, size_t n);
+static void held_seals(char *out, size_t n);
 static void send_serve(void) {
-    char json[384], pw[32] = "";
+    char json[1280], pw[32] = "";
     const char *with = game_pw[0] ? ", with a password" : "";        /* the password itself is not logged */
     if (game_pw[0]) snprintf(pw, sizeof pw, ",\"pw\":\"%s\"", game_pw);
     if (match_started) {
         /* held: whose seats we keep (a relay that restarted knows nothing of them, and can send
-         * them back here when they come by Quick Match) */
-        char names[160];
+         * them back here when they come by Quick Match); seals: those seats' seals (a newer
+         * relay then gives them only to their players' resume tokens; older ones ignore it) */
+        char names[160], seals[900];
         held_names(names, sizeof names);
-        snprintf(json, sizeof json, "{\"t\":\"serve\",\"room\":\"%s\",\"key\":\"%s\",\"running\":true,\"held\":[%s]%s}", room, host_key, names, pw);
+        held_seals(seals, sizeof seals);
+        snprintf(json, sizeof json, "{\"t\":\"serve\",\"room\":\"%s\",\"key\":\"%s\",\"running\":true,\"held\":[%s],\"seals\":{%s}%s}",
+                 room, host_key, names, seals, pw);
         host_log("host: serving room %s on %s again (match running; held: %s)%s", room, url, names[0] ? names : "none", with);
     } else {
         /* name and hero: the joiners' lists show whose game it is; approve: the host starts it
@@ -243,9 +248,16 @@ static void on_relay_frame(int op, const uint8_t *msg, size_t len) {
         char t[24];
         json_str((const char *)msg, "t", t, sizeof t);
         if (!strcmp(t, "player_joined")) {
-            char name[32];
-            json_str((const char *)msg, "name", name, sizeof name);
-            push_ev(EV_JOIN, json_int((const char *)msg, "pid", -1), name, (int)strlen(name) + 1);
+            /* "name\0seal\0": the seal (a relay with resume tokens: the hash it keeps of the
+             * player's token, never the token) is 64 hex digits, or "" */
+            char data[32 + 72], *seal;
+            json_str((const char *)msg, "name", data, 32);
+            seal = data + strlen(data) + 1;
+            json_str((const char *)msg, "seal", seal, 72);
+            int hexits = 0;
+            while ((seal[hexits] >= '0' && seal[hexits] <= '9') || (seal[hexits] >= 'a' && seal[hexits] <= 'f')) hexits++;
+            if (hexits != 64 || seal[64]) seal[0] = 0;
+            push_ev(EV_JOIN, json_int((const char *)msg, "pid", -1), data, (int)(seal - data + strlen(seal) + 1));
         } else if (!strcmp(t, "player_left")) {
             push_ev(json_int((const char *)msg, "lost", 0) ? EV_LOST : EV_LEAVE, json_int((const char *)msg, "pid", -1), NULL, 0);
         } else if (!strcmp(t, "seats")) {
@@ -262,8 +274,10 @@ static void on_relay_frame(int op, const uint8_t *msg, size_t len) {
             json_str((const char *)msg, "room", r, sizeof r);
             if (!strcmp(op, "serve") && !strcmp(code, "taken")) push_ev(EV_TAKEN, 0, r, (int)strlen(r) + 1);
         } else if (!strcmp(t, "welcome")) {
-            /* "lock":true: it keeps games with a password (a name never holds a quote) */
-            push_ev(EV_WELCOME, strstr((const char *)msg, "\"lock\":true") != NULL, NULL, 0);
+            /* "lock":true: it keeps games with a password; "resume":true: it gives resume tokens
+             * (a name never holds a quote) */
+            int lock = strstr((const char *)msg, "\"lock\":true") != NULL, resume = strstr((const char *)msg, "\"resume\":true") != NULL;
+            push_ev(EV_WELCOME, lock | resume << 1, NULL, 0);
         } else if (getenv("RT_NET_DEBUG")) host_log("host: relay %s", (const char *)msg);
     } else if (len >= 2) {
         push_ev(EV_DATA, msg[0] | msg[1] << 8, msg + 2, (int)len - 2);
@@ -358,7 +372,8 @@ typedef struct {
     int used, pid, accepted, closed;
     uint32_t obj, addr;                  /* guest connection and address objects */
     ev *in_head, *in_tail;
-    char name[32];                       /* relay nickname */
+    char name[32];                       /* relay nickname (a seat given with a resume token: the seat's) */
+    char seal[65];                       /* that seat's seal, "" none: held, it goes only to that seal */
     int key, slot;                       /* the engine's player key and seat (0 = not yet known) */
     int checked;                         /* rejoin: looked for a held seat */
     int away;                            /* the relay connection dropped; the engine is not told (seat held) */
@@ -426,6 +441,15 @@ static void take_over(sess_t *s) {
     s->used = 0;                         /* by_pid finds the held session now */
 }
 
+/* Is newcomer s the player of held seat o? Through a relay that gives resume tokens, a seat with a
+ * seal goes only to that seal (the player showed its token, whatever their name now), a seat
+ * without one by name to a newcomer without one; through an older relay ("resume" not in its
+ * welcome: no seals), by name. Not known yet (-1): by seal, as with a newer one. */
+static int same_seat(const sess_t *o, const sess_t *s) {
+    if (relay_resume != 0 && (o->seal[0] || s->seal[0])) return o->seal[0] && !strcmp(o->seal, s->seal);
+    return !strcasecmp(o->name, s->name);
+}
+
 static void track_seats(void) {
     uint32_t now = host_time_ms();
     for (int i = 0; i < nsess; i++) {
@@ -443,7 +467,7 @@ static void track_seats(void) {
             s->checked = 1;
             for (int j = 0; j < nsess; j++) {
                 sess_t *o = &sess[j];
-                if (o != s && o->used && !o->closed && o->away && o->key > 0 && o->slot > 0 && !strcasecmp(o->name, s->name)) {
+                if (o != s && o->used && !o->closed && o->away && o->key > 0 && o->slot > 0 && same_seat(o, s)) {
                     o->away_since = now;         /* do not give the seat up during the handshake */
                     s->heir_of = j + 1;
                     ST32(ent + 0x10, (uint32_t)o->slot);
@@ -486,6 +510,18 @@ static int held_names(char *out, size_t n) {
         k++;
     }
     return k;
+}
+/* "A":"<seal>",…: the held seats that have a seal (send_serve) */
+static void held_seals(char *out, size_t n) {
+    size_t len = 0;
+    out[0] = 0;
+    for (int i = 0; i < nsess; i++) {
+        sess_t *s = &sess[i];
+        if (!s->used || s->closed || !s->away || s->key <= 0 || !s->name[0] || !s->seal[0] || strchr(s->name, '"') || strchr(s->name, '\\')) continue;
+        int w = snprintf(out + len, n - len, "%s\"%s\":\"%s\"", len ? "," : "", s->name, s->seal);
+        if (w < 0 || (size_t)w >= n - len) { out[len] = 0; break; }
+        len += (size_t)w;
+    }
 }
 
 /* ------------------------------------------------------------------ guest objects (MT transport) */
@@ -1628,6 +1664,9 @@ void rg_server_pump(void) {
                     s->used = 1;
                     s->pid = e->pid;
                     if (e->len > 0) snprintf(s->name, sizeof s->name, "%.*s", e->len, (const char *)e->data);
+                    int nl = 0;                         /* then the seat's seal, if any */
+                    while (nl < e->len && e->data[nl]) nl++;
+                    if (nl + 1 < e->len) snprintf(s->seal, sizeof s->seal, "%.*s", e->len - nl - 1, (const char *)e->data + nl + 1);
                     host_log("host: player %d (%s) joined", e->pid, s->name);
                 }
             }
@@ -1654,11 +1693,12 @@ void rg_server_pump(void) {
             if (serving && !match_started) seats_update((const char *)e->data);
             free(e);
         } else if (e->kind == EV_UP) {
-            relay_locks = -1;                               /* until its welcome */
+            relay_locks = relay_resume = -1;                /* until its welcome */
             if (serving && !serve_sent) try_serve();        /* the same room and key: it is ours again */
             free(e);
         } else if (e->kind == EV_WELCOME) {
-            relay_locks = e->pid;
+            relay_locks = e->pid & 1;
+            relay_resume = e->pid >> 1 & 1;
             if (serving && !serve_sent) try_serve();        /* a game with a password waited for it */
             free(e);
         } else if (e->kind == EV_SERVING) {
@@ -1684,7 +1724,7 @@ void rg_server_pump(void) {
             seats_clear();
             serve_sent = served = 0;
             reserve_at = 0;
-            relay_locks = -1;                               /* the next relay says again (its welcome) */
+            relay_locks = relay_resume = -1;                /* the next relay says again (its welcome) */
             pw_blocked = 0;
             pthread_mutex_lock(&send_lock);
             rt_link *l = ws;

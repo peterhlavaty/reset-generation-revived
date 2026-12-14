@@ -127,10 +127,11 @@ window and [tinyaudio](https://crates.io/crates/tinyaudio) sound:
 * Next to the program: `data/` (the game data, pre-patched for 640×360 by
   `tools/rgtool/src/pakpatch.rs`; saves go there too, so the folder must be writable),
   `revived.ini` (`server=auto|online|lan|ws://…`, `nickname=`, `scale=fit|1|2|4`,
-  `fullscreen=`, `host_players=`, `host_hero=`, `host_password=`; written on first start,
-  `--key=value` arguments override it), `ResetGeneration.log` (`--log=PATH` elsewhere),
-  `README.txt` for players, and on Windows `LAN-Setup.exe`. The game runs with `data/` as its
-  current directory, so a folder name with non-ASCII characters works.
+  `fullscreen=`, `host_players=`, `host_hero=`, `host_password=`, and `resume_<nickname>=` with
+  the resume tokens, saved under a file lock since games started from one folder share the file;
+  written on first start, `--key=value` arguments override it), `ResetGeneration.log`
+  (`--log=PATH` elsewhere), `README.txt` for players, and on Windows `LAN-Setup.exe`. The game
+  runs with `data/` as its current directory, so a folder name with non-ASCII characters works.
 * Windows: borderless fullscreen on the window's monitor with F11 or Alt+Enter (remembered),
   the icon as an exe resource (llvm-mingw `windres`); one self-contained `.exe` (static CRT).
 * Online: joins games (Quick Match) like Android and hosts them: F5 in the main menu (or `host=auto`,
@@ -187,9 +188,14 @@ online play included (Quick Match, hosting with F5 or the HOST touch button), ex
   state machine (one action at a time; a request is sent and its reply looked for in the frames
   that came in), `server.c`'s relay link from `rg_server_pump`. The relay is the public server
   (`?server=ws://…/ws` picks another; a page cannot find LAN games). The name comes from the
-  field at the top left (`?nick=`), kept in `localStorage` (`rg-nick`; made up at first). F5 is
-  the host key there, not "reload". Verified 2026-11-25: browser ↔ desktop both ways (each one
-  hosting) on a local relay, and the deployed page joining a desktop host on the public server.
+  field at the top left (`?nick=`), kept in `localStorage` (`rg-nick`; made up at first; the
+  resume tokens in `rg-resume-<nickname>`). F5 is the host key there, not "reload". The page
+  closes its links on `pagehide` (closed, navigated elsewhere, or put into the back/forward
+  cache, where Chrome keeps a frozen page's WebSockets open: the relay saw no drop until the
+  page came back), so the relay and the match's host see the drop at once; a page restored from
+  that cache shows "Connection lost" and reconnects like after a lost network. Verified
+  2026-11-25: browser ↔ desktop both ways (each one hosting) on a local relay, and the deployed
+  page joining a desktop host on the public server.
 * **Testing.** `?keys=F:KEY,…&shots=F,…` in the page address presses keys and takes screenshots
   at engine frames like rgtest's `--keys`/`--shots` (the page then pulls sound like rgtest, so
   the frames match); `serve-web` saves the shots as `build/shots/web-FFFFF.png`, and
@@ -317,10 +323,13 @@ phone and open it (allow "install unknown apps" for the file manager), or
 * Audio: AAudio, the engine's 8 kHz mono mix resampled to the device rate.
 * Pause/resume freezes the engine clock so its 32 fps limiter does not race on resume.
 * Online: `files/revived.ini` in the app's internal storage holds `server=`, `nickname=`,
-  `host_players=` and `host_password=` (written on first launch with the build's default
-  server and a random name); `net_debug=1` there turns on `RT_NET_DEBUG` (an app has no
-  environment to set it in). Every 1024 ticks the log shows the engine's time per tick and how
-  far it runs behind its 32 fps frame schedule.
+  `host_players=`, `host_password=` and `resume=` (written on first launch with the build's
+  default server and a random name). `resume=` keeps the resume tokens, the way back into a
+  match's seat after the app restarted (docs/MULTIPLAYER.md "Resume tokens"); the file is saved
+  to a new one renamed over the old, as a token given or dropped mid-match must survive a kill.
+  `net_debug=1` there turns on `RT_NET_DEBUG` (an app has no environment to set it in). Every
+  1024 ticks the log shows the engine's time per tick and how far it runs behind its 32 fps
+  frame schedule.
 
 ## Testing
 

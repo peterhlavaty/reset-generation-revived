@@ -12,7 +12,7 @@ Status (2026-11-25):
 | Casino system (login, casino enter, Quick Match queue, lock, matched-up) | **Done** — both players listed in "Players in Match", "Game starting…" |
 | Game room bot (`server/src/gameroom.rs`: handshake, seating on 0x15, forwarding) | **Done** |
 | Game server (channel 0x16) | **Done** by the hosting player's engine (`native/rt/server.c`; verified host ↔ client, including a client killed and coming back) |
-| Going back into a match after a crash / dropped connection | **Done**, no time limit: the seat is held as long as the match runs (see "Dropped connections") |
+| Going back into a match after a crash / dropped connection | **Done**, no time limit: the seat is held as long as the match runs; newer games get it back with a secret resume token under any name, no one gets it by their name (see "Dropped connections" and "Resume tokens") |
 | Games with a password | **Done** (2026-12): the host sets one (F5, then PASSWORD); the relay seats only the players who give it, older games never see such a game (tests: `server/tests/edge_password.rs`); see "Games with a password" |
 | Friendly arenas, rankings, statistics, achievements, friends | Answered with empty/OK replies so the client does not stall; not implemented |
 
@@ -288,15 +288,23 @@ Android `host_password=` in `revived.ini`, the browser `localStorage` `rg-host-p
   not take over a room players made by another name, nor the lobby (`taken`). What is left:
   after a relay restart whoever serves a running match's name first holds it (the relay keeps
   nothing to tell the host apart; the host's game keeps trying and its players are not sent
-  back), but the name can no longer be found out by asking.
-* Going back into such a match: Quick Match does not send a dropped player back by name (a name
-  alone would take the seat). Their next list (a game that knows passwords) has the seat first,
-  `back` 1, picked with the password like a game; the joining game remembers the passwords it
-  gave in this session and picks a way back by itself. An older game under that name stays in
-  Quick Match. A relay that restarted learns the password again from the host's `running` serve
-  (`adopt`). Someone who logs in under a dropped player's name first keeps that player out: the
-  player comes back as `Bob2`, and the held seat goes by the name (no one gets it, the squatter
-  neither); a player identity in the protocol would be needed for more.
+  back), but the name can no longer be found out by asking. The stranger cannot name the seals
+  of the seats given with resume tokens, so a held seat it names with a seal goes to no one. It
+  can name seats without seals, as an older host does: those then go by name, and it draws their
+  players, token or not, as before resume tokens (see "Resume tokens", what is left).
+* Going back into such a match: a game with resume tokens (below, "Resume tokens") goes back
+  with its token, under any name and without the password: the token was given only to a
+  player the password let in, it cannot be guessed, and a game restarted after a crash no
+  longer has the password it gave. Older games: Quick Match does not send a dropped player back
+  by name (a name alone would take the seat). Their next list (a game that knows passwords) has
+  the seat first, `back` 1, picked with the password like a game; the joining game remembers
+  the passwords it gave in this session and picks a way back by itself. An older game under that
+  name stays in Quick Match. A relay that restarted learns the password again from the host's
+  `running` serve (`adopt`). Someone who logs in under the name of a dropped player whose game
+  is older keeps that player out: the player comes back as `Bob2`, and the held seat goes by the
+  name (no one gets it, the squatter neither). A seat given with a token has no `back` entry at
+  all (the squatter's list does not show it) and waits for its token: the real player, back as
+  `Bob2`, shows the token and Quick Match sends them straight into the seat.
 * Play Again: the host's next game has its password again; the joining games send the one they
   kept for that host when the player picks it.
 * The password is never logged (the relay logs "with a password" and "gave a wrong password";
@@ -347,13 +355,18 @@ Android `host_password=` in `revived.ini`, the browser `localStorage` `rg-host-p
   away after `HOST_BACK_MS`. The room of a started match whose host left stays until then, also
   when it is empty.
 * Once the match runs the host serves it as `{"t":"serve","room","key","running":true,
-  "held":[names]}`: never listed as a waiting game (also after a relay restart; older hosts
+  "held":[names],"seals":{name:seal}}`: never listed as a waiting game (also after a relay restart; older hosts
   without `running` are listed again then). While the host's link is down, its engine holds the
   seats of its relay players; when the link comes back, the relay closes those players (4004,
-  "host back") and records them as dropped, so their next Quick Match puts them back in; one who
-  already waits in Quick Match is sent back at once. A `running` serve the relay does not know
+  "host back") and records them as dropped, so their next Quick Match puts them back in (a seat
+  given with a resume token: when the player's game shows the token again, which it does on
+  every login); one who already waits in Quick Match is sent back at once. A `running` serve the relay does not know
   (a restarted relay, or the host came back after `HOST_BACK_MS`) is taken as that match: the
-  `held` names (up to 8) are recorded as dropped from it and go back in the same way.
+  `held` names (up to 8, each once in any case) are recorded as dropped from it and go back in
+  the same way; a held seat that `seals` names (it was given with a resume token) waits for that
+  token instead, and the players who showed it on this relay before are told `resumed` and sent
+  back. Each held name's seal is looked up in `seals` by that name (any case); other entries are
+  ignored, however many there are, so none can push a held seat's seal out.
 * If the server of a started match leaves and does not come back within 15 s (`HOST_BACK_MS`),
   the relay closes every player of that room (4003, "host gone"); their engines show "connection
   lost". The relay never forwards game packets (channel 0x16) between the players of a served
@@ -363,7 +376,10 @@ Android `host_password=` in `revived.ini`, the browser `localStorage` `rg-host-p
   when the native call returns).
 * A `hello` with the name of a connection that is still in a match, from the same address, takes
   that connection over (a restarted game keeps its name and goes back in), as does any `hello`
-  for a connection that has been silent for a while.
+  for a connection that has been silent for a while. Not by address a connection that holds a
+  seat given with a resume token (one home, a carrier's shared address, every game of
+  `cargo x lan-test` on 127.0.0.1): its restarted game gets another name and takes the seat back
+  with its token, which closes the old connection.
 * A stalled uplink does not freeze the match. `link_send` only queues the frame; each link's
   writer thread sends the queue in order (`native/rt/link.c`; TLS records go out from a copy, so
   the reader never waits for a send). A link whose `send()` gets nothing out for 15 s
@@ -414,8 +430,9 @@ Test aids (desktop game): `--keys=T:KEY,...` presses keys T ms after start (`ESC
 ### Dropped connections and going back into a match
 
 A client whose game crashed or lost the network can go back into the match it was in: start the
-game again (or choose Quick Match) with the **same nickname** — at any time while the match
-runs; there is no time limit. Meanwhile the match goes on; that player's turns time out.
+game again (or choose Quick Match) — at any time while the match runs; there is no time limit.
+A game with resume tokens (below) goes back under any name, an older one with the **same
+nickname**. Meanwhile the match goes on; that player's turns time out.
 
 What the engine does on its own is not enough. Its acceptor is polled all match long and the
 per-connection handshake (`0x1000d8c0`) takes a late joiner in, but always as a **new** player:
@@ -433,12 +450,14 @@ the seat instead (`native/rt/server.c`):
   only client's drop emptied it: the player came back into a new room without the host); it
   goes at `unserve`.
 * Casino (`server/src/casino.rs`): a hosted room becomes `running` when its players are sent
-  into it; a player whose connection drops in it is remembered in `dropped` with the time. Their
+  into it; a player whose connection drops in it is remembered in `dropped` with the time (a
+  seat given with a resume token: its pass waits for the token instead, never for the name). Their
   next Quick Match request (case 9), at any time while the room is served (`rejoin_ms: None`;
   `rg-relay --rejoin-secs N` would set a limit), is answered as usual and then starts a one-player match into that room instead of queueing. `unserve` (the host's listener
   closed: match over) forgets the room.
-* Host side (`track_seats`): a new connection with the same name as a held session gets
-  its old seat (preset in the pending join, so state 3 skips the seat search) and key (hook on
+* Host side (`track_seats`): a new connection with the same seal as a held session (a seat given
+  with a resume token; `player_joined` carries it), or, for seats without one, the same name,
+  gets its old seat (preset in the pending join, so state 3 skips the seat search) and key (hook on
   the key allocator `0x10023f40`). The handshake sends the battle state on the new connection;
   then the held session takes over the new relay player id (the engine keeps using its old
   connection object for that key: `0x1005c340` does not register a key twice).
@@ -466,6 +485,116 @@ the seat instead (`native/rt/server.c`):
 * Host: the engine never destroys connection objects, so session slots are never reused
   (`MAX_SESS` 4096; it was 64, which a long-running host could use up), and nothing is sent on a
   closed session.
+
+### Resume tokens
+
+A name is no proof: anyone may log in as `Bob`. Since 2026-12 a seat goes back to its player by a
+secret the relay gave that player's game when the match started, whatever their name then.
+
+* Who: a game says `"resume":true` in `hello`, a relay `"resume":true` in `welcome` (every
+  welcome: a host's game learns it there too). A game sends tokens only to a relay that said so.
+* When a hosted match starts (its room served), each player whose game said `resume` gets
+  `{"t":"seat","room":R,"token":T}` before the LOCK that sends it there: `T` is 128 random bits
+  from the OS (`getrandom`), 32 lower-case hex digits. The relay keeps only its seal,
+  `SHA-256("rg-seat-v1\n" + room key + "\n" + T)` (`casino::seal`), bound to the match (the room
+  key) and the seat (its name in the match). The host's engine learns the seal, never the token:
+  `player_joined` carries `"seal"` (64 hex digits) and, as `name`, the seat's name (older hosts
+  know the seat by it).
+* The game keeps the token (`net.c`, at most 4, 12 hours, per relay URL) and its frontend stores
+  it like the host password: desktop `resume_<nickname>=` in `revived.ini` (per nickname: games
+  started from one folder share the file), Android `resume=` in its `revived.ini` (written to a
+  new file and renamed over it), the browser `localStorage` `rg-resume-<nickname>`. Entries are
+  `<unix time>,<room>,<token>,<relay url>`, joined by `;` (`rg_net_resume` / `rg_net_set_resume`).
+* After every welcome that says `resume` the game sends `{"t":"resume","room":R,"token":T}` for
+  each token it keeps for that relay, before the engine's first request. The relay compares the
+  seal in constant time and answers `{"t":"resumed","room":R}` only for a seat of that match
+  (nothing at all otherwise). Its next Quick Match request (case 9) is answered as usual and then
+  sends it into that seat: no list, no password, no `back` entry. The casino id is the one the
+  seat had (the players' screens know it), unless someone else has it now.
+* If the seat's old connection is still there (a game restarted faster than the relay saw the old
+  link drop), the token closes it (4002, "replaced"); the host's engine holds the seat as for a
+  dropped player and gives it to the token's connection.
+* A seat given with a token is never given by name, neither in an open game nor in one with a
+  password: a dropped token seat is not recorded in `dropped`, a started hosted match admits only
+  the connections the casino sent there (`Casino::sent`, `may_enter`), the host's `track_seats`
+  matches a held seat with a seal only to the same seal (`same_seat`), and a `hello` does not
+  take over a token holder's connection by its address. A stranger who logs in under the
+  player's name gets no seat, no `back` entry and no room; the real player, back as `Bob2`, gets
+  the seat with the token. A stranger under that name does not get the seat's casino id either.
+  Older games' seats go by name as before (their only way back).
+* The same connection keeps its seat without showing the token: Back or Quick Match on "Game
+  starting" (before it got into the room) puts it back into the seat with its next Quick Match,
+  as for an older game.
+* Until the player's game has shown it got the token (its LOCK answer after the `seat`, entering
+  the room, or showing the token), a drop also keeps the old way back by name: a `seat` sent to a
+  connection that was already dead (a phone that lost its network while waiting) never reached
+  the game, and the seat must not be lost for the whole match. Such a seat goes to whoever asks
+  under that name first, as an older game's does (a stranger who waits for it under the name in
+  an open game gets it); the window is normally milliseconds (the LOCK answer follows the `seat`
+  at once). It is not bound to the player's network: a phone that lost it usually comes back on
+  another one, which is the case this way back is for.
+* A game with a password: the token alone takes the seat back, without the password. The relay
+  gives a token only to a player the password let in, 128 random bits are not guessed, and a
+  game restarted after a crash no longer has the password it gave (it keeps it for the session
+  only): asking for it again would fail exactly the players the way back is for.
+* A normal leave (surrender, match over: the relay's `left` with the room) ends the token; the
+  game forgets it too. A match whose host is gone (4003) ends it on the relay; the game's entry
+  stays unused until it expires. A wrong token, one for another room, or a malformed one gets
+  nothing, not even an answer; a connection may send 8 `resume` (`RESUME_MAX`) and 4 are
+  remembered (`CLAIMS_MAX`). That only bounds the work: 128 random bits are not guessed (2^128
+  tries for one seat), so no limit across connections is needed. Seals are compared in constant
+  time (`same_seal`).
+* Tokens are never logged (`--log-packets` logs binary packets only; the relay logs "has a seat
+  waiting", the game "comes with a resume token") and never sent to anyone but their player; the
+  host's engine and the other players get the seal at most. A game does not ask for tokens over a
+  `wss://` address that fell back to plain `ws://` (`link_fell_back`: port 80 when TLS fails,
+  which anyone on the path can cause by blocking 443): its seat then goes by name, as with an
+  older relay.
+* Relay restart: the host's `running` serve names each held seat's seal (`"seals"`), so the new
+  relay waits for those tokens (`adopt`); players who showed a token before the host came back
+  are told `resumed` and sent in when it does. The host's relay link dropping and coming back
+  changes nothing (the passes stay with the room; the host keeps the seals with its sessions).
+* Compatibility: older games (no `resume`) keep the way back by name; an older host works with a
+  newer relay (it matches the seat by the `name` the relay gives, the seat's); a newer game
+  with an older relay (no `resume` in its welcome) sends no token and goes back by name, and a
+  newer host then matches by name only.
+
+Verified 2026-12-14 on one PC against a local relay, behind a proxy that cut one player's
+connection: in a `lan-test 3` match a joiner's link was cut and its game quit; another game from
+its own folder logged in under that name and Quick Match found no game for it; the restarted
+game logged in as `Player32`, Quick Match sent it straight into its seat (same key, seat and
+casino id, on every screen) and the match ran to Battle Stats, after which the stored tokens
+were gone. The same in a game with a password (no password typed on the way back) and with the
+browser as the player (the page closed and opened again, the token in `localStorage`). And
+after a relay restart under a running match (the test relay stopped and started on the same
+port): the host served the match again with its seals, and the player, back through the lost
+connection dialog and Quick Match, went into its seat by the token. With the relay before resume
+tokens the new games asked for none and a restarted player went back by name, as before. No log
+held a token.
+
+What is left:
+
+* An older game's seat goes by name: someone who logs in under that name first keeps the player
+  out (see "Games with a password"). So does a seat whose token never reached the game (above).
+* A player who comes back without the token (another device, cleared browser storage, a
+  desktop nickname changed: the token is kept per nickname) cannot get the seat back; it stays
+  held until the match ends. So does one whose game crashed in the frame between getting the
+  token and storing it.
+* After a relay restart, whoever serves a running match's name first holds it (see "Games with a
+  password"). The stranger cannot name the seals, so a held seat it names with a seal goes to no
+  one. But it can name seats without seals, as an older host does: those go by name, and it
+  draws their players, token or not, as before resume tokens. Refusing the way back by name to a
+  connection that showed a token for that room would close this, but would also strand token
+  holders behind an older host after a relay restart; it waits until older hosts are gone. A
+  host-side secret does not fix the first-serve rule cheaply: the host already has one (its
+  `key`), but a restarted relay has nothing to check it against. Something that survives the
+  restart would have to vouch for the host (a file on the relay, or the players' games carrying
+  a hash of the host's key next to their token), and `serve` would need a provisional owner that
+  a later, proven host replaces; it would still protect nothing while the stranger comes first and
+  the players' games are older.
+* An older host's serve after a relay restart has no seals: its seats go by name.
+* Tokens travel in the clear over a `ws://` address set on purpose (LAN relays, a local relay)
+  and are kept in plain text (`revived.ini`, `localStorage`), like the host password.
 
 Client login state (`native/rt/net.c`): the engine logs in with `login()` and never calls
 `startLoginScreen()`, which is what reset `loginErrorState`/`loginCancelled`. One failed attempt (no host found yet, a dropped broadcast) therefore made every later attempt report
@@ -500,12 +629,15 @@ WebSocket at `/ws`. Text frames are JSON control messages, binary frames are gam
 
 | Client → server | Server → client |
 |---|---|
-| `{"t":"hello","v":1,"name":"Nick"}` (games: `"pick":true,"lock":true`) | `{"t":"welcome","id","name","lock":true}` (name made unique; `lock`: keeps games with a password) |
+| `{"t":"hello","v":1,"name":"Nick"}` (games: `"pick":true,"lock":true,"resume":true`) | `{"t":"welcome","id","name","lock":true,"resume":true}` (name made unique; `lock`: keeps games with a password; `resume`: gives resume tokens) |
 | `{"t":"create"\|"join"\|"move","room":"X"}` | `{"t":"joined","room","members":[…]}` or `{"t":"error","code":"not_found"\|"full"…}` |
 | `{"t":"serve",…,"pw":"PW"}` (a host's game with a password) | `{"t":"serving","room"}` or `{"t":"error","op":"serve","code":"bad_pw"}` |
 | `{"t":"pick","id":ID,"pw":"PW"}` | a seat (a new `games`), or `{"t":"pick_refused","id","code":"password"\|"slow","ms"}` |
 | `{"t":"leave"}` | `{"t":"left"}`; others get `peer_joined` / `peer_left` |
 | `{"t":"ping"}` | `{"t":"pong"}` |
+| (a hosted match starts) | `{"t":"seat","room","token"}` to each player whose `hello` said `resume` (see "Resume tokens") |
+| `{"t":"resume","room":R,"token":T}` (after a welcome with `resume`) | `{"t":"resumed","room"}` for that match's seat, else nothing |
+| `{"t":"serve",…,"running":true,"held":[names],"seals":{name:seal}}` (a host, match running) | the host's engine gets `{"t":"player_joined","pid","name","seal"}` (`seal` for a seat given with a token) |
 | `{"t":"rooms"}` | `{"t":"rooms","rooms":[…]}` |
 | binary packet (≤ 2048 bytes) | relayed in order to the other room members — except in `CasinoSystem` |
 
