@@ -150,7 +150,7 @@ static void on_frame(int gen, int op, const uint8_t *msg, size_t len) {
         char t[24];
         json_str((const char *)msg, "t", t, sizeof t);
         if (!strcmp(t, "pong") || !strcmp(t, "peer_joined") || !strcmp(t, "peer_left")) return;
-        if (!strcmp(t, "games")) { rg_lobby_message(gen, (const char *)msg); return; }   /* Quick Match: lobby.c */
+        if (!strcmp(t, "games") || !strcmp(t, "pick_refused")) { rg_lobby_message(gen, (const char *)msg); return; }   /* Quick Match: lobby.c */
         pthread_mutex_lock(&lock);
         if (!strcmp(t, "joined") && entering[0]) {   /* before the packets behind it */
             snprintf(room, sizeof room, "%s", entering);
@@ -315,7 +315,7 @@ static void do_login(void) {
     if (!nickname[0]) snprintf(nickname, sizeof nickname, "Player%04d", rand() % 9000 + 1000);
     if (!ws_connect()) { err_state = 3; login_in_progress = 0; return; }
     char json[120], out[512];
-    snprintf(json, sizeof json, "{\"t\":\"hello\",\"v\":1,\"name\":\"%s\",\"pick\":true}", nickname);   /* pick: lobby.c */
+    snprintf(json, sizeof json, "{\"t\":\"hello\",\"v\":1,\"name\":\"%s\",\"pick\":true,\"lock\":true}", nickname);   /* pick, lock: lobby.c */
     if (!request(json, "welcome", out, sizeof out)) {
         host_log("net: login rejected: %s", out);
         ws_close();
@@ -459,7 +459,7 @@ static int step_login(void) {   /* 1 when done */
         int s = link_state(ws);
         if (s == 0 && !due(wait_until)) return 0;
         if (s != 1) { host_log("net: cannot connect to %s", ws_url); ws_close(); err_state = 3; login_in_progress = 0; return 1; }
-        snprintf(json, sizeof json, "{\"t\":\"hello\",\"v\":1,\"name\":\"%s\",\"pick\":true}", nickname);   /* pick: lobby.c */
+        snprintf(json, sizeof json, "{\"t\":\"hello\",\"v\":1,\"name\":\"%s\",\"pick\":true,\"lock\":true}", nickname);   /* pick, lock: lobby.c */
         req_start(json, "welcome");
         stage = 2;
         return 0;

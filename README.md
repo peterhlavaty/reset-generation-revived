@@ -62,7 +62,7 @@ start over).
 | Drop the block | hold Ctrl | **DROP** above it (or hold ROTATE / OK) | hold A |
 | Select (the choice shown at the bottom left) | Enter | **SELECT** (Android: ▬), top left | Start or X |
 | Back (the choice at the bottom right), skip the intro | Esc or Backspace | **BACK** (Android: ✕), top right; in the app also the phone's Back | B |
-| Message the others (online match) | Esc, then *Message*: type (Backspace deletes, AltGr characters like @ work, accents become plain letters), Down to *Send*, Enter (on Android Enter sends right from the text) | Android: ✕, then *Message*: the phone's keyboard opens; type, its Enter sends (the phone's Back puts the keyboard away, a tap on the game brings it back). Phone browser: — | — |
+| Message the others (online match) | Esc, then *Message*: type (Backspace deletes, AltGr characters like @ work, accents become plain letters), Down to *Send*, Enter (on Android Enter sends right from the text) | Android: ✕, then *Message*: the phone's keyboard opens; type (suggestions, glide and voice typing and paste work too; accents become plain letters), its Enter sends (the phone's Back puts the keyboard away, a tap on the game brings it back). Phone browser: — | — |
 | Host a multiplayer game (main menu) | F5 (on Macs and many laptops fn + F5) | **HOST** | — |
 | Full screen | F11 or Alt+Enter on Windows; elsewhere maximize the window | — | — |
 
@@ -87,11 +87,15 @@ players.
 ### Play with friends (2–4 players)
 
 1. One player hosts: in the main menu press **F5** (touch: **HOST**), choose the number of
-   players (Left/Right, then Enter or OK) and a hero.
+   players (Left/Right, then Enter or OK) and a hero. For a game only your friends can join, go
+   Down to **PASSWORD** first, press Enter (OK), type a password (6 to 12 letters and digits;
+   empty: none) and press Enter (OK). Without a keyboard Up/Down choose a
+   letter, Right adds it, Left takes one away. The game remembers it; tell it to your friends.
 2. Everyone else chooses **Quick Match** in the main menu and a hero, then the friend's game in
    the list (Up/Down, then Enter or OK; a game hosted from your own home network is chosen for
    you). The *Players in Match* screen shows the host and the players already in the game; Up/Down
-   open the list again to move to another game.
+   open the list again to move to another game. A game with a padlock asks for its password:
+   type it and press Enter (OK); Esc (Back) cancels. The game remembers it until you close it.
 3. The host sees who sat down. When all seats are taken, Enter (OK) starts the match. Someone
    you do not know took a seat? Select the name and press Enter: the seat goes to the next
    player. Esc (Back) stops hosting. The host plays too.
@@ -113,8 +117,13 @@ presses F5 (HOST) again and the others choose *Play Again*.
   administrator rights. A Linux or Mac host with a firewall must allow TCP and UDP port 8787
   from the local network. The browser version plays over the internet only.
 * **If your game crashes during a match,** start it again with the same name and choose Quick
-  Match: you return to your seat, for as long as the match runs. (Not for the host: if the
-  host's game ends, so does the match.)
+  Match: you return to your seat, for as long as the match runs. In a game with a password the
+  list shows *YOUR SEAT*: choose it and type the password. (Not for the host: if the host's game
+  ends, so does the match.)
+* **Passwords** work only with this version on both sides and on the server: older versions of
+  the game do not see games with a password. If the host sees *THE SERVER CANNOT KEEP A
+  PASSWORD*, the server is older: host without one. Wrong guesses are slowed down, so a password
+  of 6 or more letters and digits is hard to guess; do not use one you use anywhere else.
 
 More about LAN games, the firewall and the settings: `README.txt` in the game folder.
 

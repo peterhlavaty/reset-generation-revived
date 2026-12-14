@@ -13,6 +13,7 @@ Status (2026-11-25):
 | Game room bot (`server/src/gameroom.rs`: handshake, seating on 0x15, forwarding) | **Done** |
 | Game server (channel 0x16) | **Done** by the hosting player's engine (`native/rt/server.c`; verified host ↔ client, including a client killed and coming back) |
 | Going back into a match after a crash / dropped connection | **Done**, no time limit: the seat is held as long as the match runs (see "Dropped connections") |
+| Games with a password | **Done** (2026-12): the host sets one (F5, then PASSWORD); the relay seats only the players who give it, older games never see such a game (tests: `server/tests/edge_password.rs`); see "Games with a password" |
 | Friendly arenas, rankings, statistics, achievements, friends | Answered with empty/OK replies so the client does not stall; not implemented |
 
 Until 2026-11-25 there was also a Windows build that ran the original engine DLL in a 32-bit Java
@@ -71,8 +72,9 @@ What happens:
   tick.
 * While hosting, a status strip at the top says how many players are in (counts include the
   host); once a player sits down the start panel replaces it. The desktop game also shows the
-  status in its title bar and saves `host_players`. Android has a HOST touch button in the main
-  menu (hidden while hosting) and remembers `host_players` in `revived.ini`.
+  status in its title bar and saves `host_players` (and `host_password`, "Games with a
+  password"). Android has a HOST touch button in the main menu (hidden while hosting) and
+  remembers both in `revived.ini`.
 
 Relay side: `serve` with `players` registers a hosted game with the casino (`casino.rs`). Every
 hosted game has its own seats, whatever the other games do (until 2026-11-25 the queue only fed
@@ -184,6 +186,13 @@ network (a chooser, `Client.picks`).
   OK/Enter/Space/Ctrl send `{"t":"pick","id":ID}` (the relay moves the player there, or resends
   the list when that game is full or gone); Back leaves Quick Match through the engine as before.
   With a seat: a line at the top, Up/Down open the list again, Back closes it.
+* A text field that `server.c` or `lobby.c` draws (a hosted game's password) gets typed text the
+  way the engine's own fields do, from every host and with no host code of its own: its owner
+  opens it with `rg_field_open` and closes it with `rg_field_close` (`native/rt/engine.h` says
+  what such a field must do). While it is open `rg_text_field()` is 3 and the characters typed
+  go to its `put()`: the desktop's and the browser's keyboard, and on Android the phone's
+  keyboard with whole words, as a password keyboard without suggestions when the field is
+  `secret` (docs/NATIVE_PORT.md, "Whole words from a soft keyboard").
 * The host's relay link gets `{"t":"seats","room":R,"names":[...],"of":N}` whenever its seated
   players change, and `server.c` shows the start panel (state 3, a player seated): START, only
   when all seats are taken, sends `{"t":"start"}` and the relay starts the match as before
@@ -216,6 +225,117 @@ network (a chooser, `Client.picks`).
   full. `cargo x lan-test N` waits for "host: N of N player(s) seated" and presses Enter in the
   host's window (rgtool posts keys to the window itself: `keys --pid=N` reaches the game without
   the focus).
+
+### Games with a password
+
+Since 2026-12 a host can give a game a password: only a player who gives it gets a seat. The
+host sets it in the picker (Down to PASSWORD, OK: `native/rt/prompt.c`; empty: none); the game
+remembers it like the player count (`rg_host_set_password` / `rg_host_password`: desktop and
+Android `host_password=` in `revived.ini`, the browser `localStorage` `rg-host-password`).
+
+* A password is 6-12 letters and digits, any case: the relay keeps it in capitals and compares
+  capitals (the game's font has capitals only, keyboard layouts differ, and a game pad or the
+  touch controls enter it letter by letter). At least 6 (`PW_MIN`): with the limits below a game
+  hears about 1,800 wrong guesses an hour at most, so a 4-digit PIN would fall within hours,
+  while 6 letters and digits (36^6, 2.2 billion) hold for decades. `serve` carries it as `"pw"`
+  (waiting and `running` alike); an empty or null `pw` is none; anything else is refused with
+  `{"t":"error","op":"serve","room":R,"code":"bad_pw"}` and the game is not offered.
+* The host's game takes the password it is given (`revived.ini`, `--host_password`, the
+  browser's storage) by the same rule, blanks around it left out. One that is not a password is
+  not taken for none: no game is offered until the host sets another (the waiting panel says
+  "THE PASSWORD IS NOT VALID", the picker "PASSWORD: NOT VALID", the log "host: the password
+  given for hosted games is not 6 to 12 letters or digits …", the password itself never), and it
+  stays where it was given until then.
+* The relay's `welcome` says `"lock":true` (it keeps games with a password). The host's game
+  sends a serve with a password only after that welcome; from a relay without it (an older one,
+  which would seat anyone) it offers nothing: "THE SERVER CANNOT KEEP A PASSWORD", and the log
+  says "host: the relay … cannot keep a password: the game is not offered".
+* Games that know passwords say `"lock":true` in `hello`. Their `games` entries have two more
+  fields, `[ID,"host",hero,seated,seats,home,ask,lock,back]`: `lock` 1 = it asks for a password
+  (a padlock in the list, `*` in `font.c`), `back` 1 = the player's own held seat in a running
+  match with a password (below). Older games are never offered a game with a password, and a
+  pick of its id by an older game only resends their list.
+* `{"t":"pick","id":ID,"pw":"…"}` picks it. A missing or wrong password, or one sent too soon
+  after wrong ones, gets `{"t":"pick_refused","id":ID,"code":"password"|"slow","ms":N}` (`ms`:
+  how long to wait, for `slow`); the list stays as it was, and the joining game asks again
+  ("WRONG PASSWORD - TRY AGAIN", "TOO MANY TRIES - WAIT N S"). The comparison takes the same
+  time whatever the password (it runs over PW_MAX bytes and never stops early). Only a waiting
+  game's id and the player's own way back are asked for a password: a pick of a running
+  match's id (not the player's way back) is answered like one for a game that is gone, so it
+  tells nothing about a guess.
+* Wrong passwords: 5 at once, then one per 2 s per connection; 10 at once, then one per 5 s
+  per network (an IPv4 address, an IPv6 /48), whatever the connection: a new one does not start
+  afresh; and 30 at once, then one per 2 s per game, from everyone (guesses spread over many
+  networks gain nothing). A /48, not a /64: a home or a server is commonly given a /48 or a
+  /56, whose /64s would each guess on their own; IPv4 users behind one carrier NAT share far
+  more already. While it is too soon even the right password is refused (`slow`), so guessing
+  faster learns nothing. The game's limit does not hold back a network's first three wrong
+  passwords for that game (`Guesses::fresh`); they count for it all the same, so it may run
+  ahead. Others guessing from many networks thus cannot keep out a player who gives the right
+  password, nor one who mistyped it twice; one whose network guessed wrong three times waits
+  like the guessers. (A game keeps count of 1,000 networks; more are held back from the start.)
+  A pick without a password is not counted. (Picks themselves: 4 at once, then one per 500 ms.)
+* No way around it. The casino never seats anyone in such a game by itself: not at home, not an
+  older game, not on a LAN relay (`lan_home`). Its room admits only the connections the casino
+  sent there after the password (`Casino::may_enter`): `create`/`join`/`move` by name gets
+  `{"t":"error","op":…,"room":R,"code":"not_found"}` (what a room that is not there gets:
+  a name cannot be tried out), also under a dropped player's name, and the room is not in
+  `rooms`.
+* No one makes a hosted game's room (`HOST_…`, or a room a game serves) by its name: only the
+  players the casino sends there do (`Net::expected`); the others get `not_found`. Otherwise,
+  after a relay restart, a stranger who knew a running match's name could sit in its room when
+  the host's game serves it again, and hear the players who gave its password. A `serve` does
+  not take over a room players made by another name, nor the lobby (`taken`). What is left:
+  after a relay restart whoever serves a running match's name first holds it (the relay keeps
+  nothing to tell the host apart; the host's game keeps trying and its players are not sent
+  back), but the name can no longer be found out by asking.
+* Going back into such a match: Quick Match does not send a dropped player back by name (a name
+  alone would take the seat). Their next list (a game that knows passwords) has the seat first,
+  `back` 1, picked with the password like a game; the joining game remembers the passwords it
+  gave in this session and picks a way back by itself. An older game under that name stays in
+  Quick Match. A relay that restarted learns the password again from the host's `running` serve
+  (`adopt`). Someone who logs in under a dropped player's name first keeps that player out: the
+  player comes back as `Bob2`, and the held seat goes by the name (no one gets it, the squatter
+  neither); a player identity in the protocol would be needed for more.
+* Play Again: the host's next game has its password again; the joining games send the one they
+  kept for that host when the player picks it.
+* The password is never logged (the relay logs "with a password" and "gave a wrong password";
+  `--log-packets` logs binary frames only; the games log "with a password"), never sent to other
+  players, and is in no `games`, `rooms` or `status`. It travels in the clear on `ws://` (LAN
+  relays, the port-80 fallback) and is kept in plain text in `revived.ini`: it keeps strangers
+  out of a game, it is no account password.
+* Tests: `server/tests/edge_password.rs`: the cases above, and a randomized run that checks after
+  every step that no one got a seat, a room or a match with a password without giving it, older
+  games saw no such game, no password reached anyone or the log, and wrong guesses kept to the
+  limits (`RG_FUZZ_SEEDS`, `RG_FUZZ_STEPS` make it longer). `cargo x lan-test 2 --password=PWTEST`:
+  the host offers it with the password, the joiners type it (`--keys=…,17500:TEXT=PWTEST`, and
+  `cargo x keys "RETURN,TEXT=PWTEST,RETURN"` posts it as characters: posted keys would type what
+  this PC's keyboard layout makes of them, a Slovak layout's digit row gives accents).
+* The prompt (`native/rt/prompt.c`) is a text field of the game's own (`rg_field`, above:
+  letters and digits, at most 12, `secret`): on Android the phone's keyboard comes up as a
+  password keyboard without suggestions. It keeps the case it was typed in (the keyboard's copy
+  of the text must match it) and shows and answers capitals. OK takes 6 or more characters (the
+  host's prompt also none); fewer: "AT LEAST 6 LETTERS OR DIGITS". Without a keyboard Up/Down
+  show a letter and Right takes it. OK is Ctrl (Android's action button, the game pads): the
+  prompt answers when it is let go with no other key between, so a desktop's Ctrl+V or
+  Ctrl+Backspace does not send a password half typed. On Windows AltGr comes as LeftCtrl +
+  RightAlt: the desktop game hands no Ctrl (OK) for it. The box (rows 232-311 at 360 rows) covers
+  the lines of the picker or list under it.
+* Verified (2026-12-14, against a local relay running this code): Android (emulator, Gboard)
+  and the browser joined a protected game hosted by the desktop game, and the desktop game
+  joined protected games hosted by Android and by the browser. The joiners saw the lock. A wrong
+  password got WRONG PASSWORD (desktop, Android and browser joiners), a too quick retry TOO MANY
+  TRIES (desktop), and cancelling left the player unseated. The right password, in any case,
+  seated the player and the match ran. The host's password was kept (`revived.ini`,
+  `localStorage`), shown on the waiting and start panels, and in no log. An older relay never
+  got the protected game (the host says THE SERVER CANNOT KEEP A PASSWORD), and a game from
+  before passwords was never seated in one. After the fixes of the same day (6 characters, the
+  network's first three wrong passwords, `not_found`, the Ctrl tap, a password given that is not
+  one), again against a local relay: the desktop joiner got WRONG PASSWORD, then AT LEAST 6 for 5
+  characters, then was seated with the right one answered by a Ctrl tap and played; an open game
+  and `lan-test 2 --password=…` ran; a host given `a!b c` offered nothing (THE PASSWORD IS NOT
+  VALID, PASSWORD: NOT VALID) until a password was typed in the picker; the Android prompt over
+  Gboard showed its lines apart and covered the picker's lines.
 
 ### When the host's link drops
 
@@ -286,9 +406,10 @@ relay itself.
 A manual `server=ws://…` works everywhere (a relay you run yourself, see "Running a server").
 
 Test aids (desktop game): `--keys=T:KEY,...` presses keys T ms after start (`ESC`, `RETURN`,
-`UP`/`DOWN`/`LEFT`/`RIGHT`, `SPACE`, `CTRL`, `F5`, or a hex AWT code), `--window_x=`/`--window_y=`,
-`--scale=1`, `--log=PATH`, `--nickname=`, `--host=auto`, `--host_players=N`,
-`--host_hero=NAME|RANDOM`; `RT_NET_DEBUG=1` logs every packet and relay message.
+`UP`/`DOWN`/`LEFT`/`RIGHT`, `SPACE`, `CTRL`, `F5`, or a hex AWT code; `T:TEXT=abc` types abc),
+`--window_x=`/`--window_y=`, `--scale=1`, `--log=PATH`, `--nickname=`, `--host=auto`,
+`--host_players=N`, `--host_hero=NAME|RANDOM`, `--host_password=X` (empty: none);
+`RT_NET_DEBUG=1` logs every packet and relay message.
 
 ### Dropped connections and going back into a match
 
@@ -379,8 +500,10 @@ WebSocket at `/ws`. Text frames are JSON control messages, binary frames are gam
 
 | Client → server | Server → client |
 |---|---|
-| `{"t":"hello","v":1,"name":"Nick"}` | `{"t":"welcome","id","name"}` (name made unique) |
+| `{"t":"hello","v":1,"name":"Nick"}` (games: `"pick":true,"lock":true`) | `{"t":"welcome","id","name","lock":true}` (name made unique; `lock`: keeps games with a password) |
 | `{"t":"create"\|"join"\|"move","room":"X"}` | `{"t":"joined","room","members":[…]}` or `{"t":"error","code":"not_found"\|"full"…}` |
+| `{"t":"serve",…,"pw":"PW"}` (a host's game with a password) | `{"t":"serving","room"}` or `{"t":"error","op":"serve","code":"bad_pw"}` |
+| `{"t":"pick","id":ID,"pw":"PW"}` | a seat (a new `games`), or `{"t":"pick_refused","id","code":"password"\|"slow","ms"}` |
 | `{"t":"leave"}` | `{"t":"left"}`; others get `peer_joined` / `peer_left` |
 | `{"t":"ping"}` | `{"t":"pong"}` |
 | `{"t":"rooms"}` | `{"t":"rooms","rooms":[…]}` |

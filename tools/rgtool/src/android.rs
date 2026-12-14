@@ -1,7 +1,8 @@
 //! `cargo x build-android`: the Android APK (sideloadable, debug-signed) in dist/:
 //! recompiled engine + native/rt + native/android host -> libresetgen.so per ABI, the game data
-//! (pre-patched for the 640x360 engine size) as assets. No Gradle and no Java code in the app:
-//! NativeActivity, packaged with aapt2 / zipalign / apksigner from the SDK.
+//! (pre-patched for the 640x360 engine size) as assets. No Gradle and no Java source in the app:
+//! NativeActivity, plus one class of native methods for the soft keyboard's text that rgtool
+//! writes as classes.dex (dex.rs), packaged with aapt2 / zipalign / apksigner from the SDK.
 //! `android-run`, `android-keys`, `android-shot`, `android-log` drive it in the emulator.
 
 use crate::native::{bearssl, c_files, compile_all, generate, patched_data, tool_jdk};
@@ -155,12 +156,19 @@ pub fn build(args: &[String]) -> R<()> {
         .arg("-A")
         .arg(&assets)
         .arg(res.join("res.zip")))?;
-    // aapt2's entries copied as they are (raw) into a new zip, plus the native libraries
+    // the app's one class (the soft keyboard's text, main.c), checked by the SDK's dexdump, which
+    // runs the dex verifier Android loads it with
+    let dex = out.join("classes.dex");
+    std::fs::write(&dex, crate::dex::ime_dex())?;
+    run(Command::new(exe(bt.join("dexdump"))).arg("-c").arg(&dex).stdout(Stdio::null()))?;
+    // aapt2's entries copied as they are (raw) into a new zip, plus the class and the native libraries
     let unsigned = out.join("unsigned.apk");
     {
         let mut z = zip::ZipWriter::new(std::fs::File::create(&unsigned)?);
         copy_entries(&linked, &mut z)?;
         let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        z.start_file("classes.dex", opts)?;
+        z.write_all(&std::fs::read(&dex)?)?;
         for p in files_with_ext(&libs.join("lib"), "so") {
             let name = p.strip_prefix(&libs)?.to_string_lossy().replace('\\', "/");
             z.start_file(name, opts)?;

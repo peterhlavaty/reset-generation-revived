@@ -4,6 +4,7 @@
 
 mod android;
 mod data;
+mod dex;
 mod deploy;
 mod native;
 mod oracle;
@@ -33,11 +34,14 @@ Build
 
 Play / test (the desktop build, Windows)
   run [game args…]       start the built game (e.g. --nickname=Bob --server=lan)
-  lan-test [N] [--server=auto|online|lan|ws://…]
+  lan-test [N] [--server=auto|online|lan|ws://…] [--password=X]
                          N games on this PC: one hosts, the others join with Quick Match
+                         (--password: 6 to 12 letters and digits; the host's game has it, the
+                         others type it)
   keys \"K1,K2,WAIT500\" [shot] [--pid=N]
                          key presses to the game window (RETURN ESC UP DOWN LEFT RIGHT CTRL F5
-                         F11 …, hex codes), then optionally a screenshot to build/shots/<shot>.png
+                         F11 …, hex codes; TEXT=abc types characters), then optionally a
+                         screenshot to build/shots/<shot>.png
   shot [name] [--pid=N]  screenshot of the game window
   killgame               end the game processes (and rg-relay.exe)
 

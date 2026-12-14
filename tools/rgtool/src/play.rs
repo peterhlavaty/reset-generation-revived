@@ -43,7 +43,7 @@ fn spawn(args: &[String], log: &str) -> R<u32> {
 pub fn run(args: &[String]) -> R<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("cargo x run [game options: --server=auto|lan|online|URL --nickname=N --host=auto --host_players=N
-                    --window_scale=N --window_x=X --window_y=Y --keys=MS:KEY,...] [--log=NAME.log]");
+                    --host_password=X --window_scale=N --window_x=X --window_y=Y --keys=MS:KEY,...] [--log=NAME.log]");
         return Ok(());
     }
     let log = args.iter().find_map(|a| a.strip_prefix("--log=")).unwrap_or("run.log").to_string();
@@ -66,9 +66,16 @@ pub fn killgame() -> R<()> {
 pub fn lan_test(args: &[String]) -> R<()> {
     let mut n = 2;
     let mut server = "auto".to_string();
+    let mut password = String::new();
     for a in args {
         if let Some(s) = a.strip_prefix("--server=") {
             server = s.to_string();
+        } else if let Some(p) = a.strip_prefix("--password=") {
+            // the game's password: 6 to 12 letters and digits (the relay's rule), typed by the joiners
+            password = p.to_ascii_uppercase();
+            if !(6..=12).contains(&password.len()) || !password.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                return Err("--password=X: 6 to 12 letters and digits".into());
+            }
         } else if let Ok(v) = a.parse::<usize>() {
             n = v.clamp(2, 4);
         }
@@ -83,6 +90,7 @@ pub fn lan_test(args: &[String]) -> R<()> {
             "--host=auto".into(),
             "--host_hero=RANDOM".into(),
             format!("--host_players={n}"),
+            format!("--host_password={password}"),
             "--keys=6000:ESC".into(),
             "--window_scale=1".into(),
             "--window_x=20".into(),
@@ -98,15 +106,38 @@ pub fn lan_test(args: &[String]) -> R<()> {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    // intro, main menu (ESC opens Quit -> No), down to Quick Match, pick the first hero
+    // with a password: the game is offered once the relay said it keeps passwords
+    while !password.is_empty() {
+        let log = std::fs::read_to_string(&host_log).unwrap_or_default();
+        if log.contains("cannot keep a password") {
+            return Err(format!("the relay cannot keep a password (an older one), see {}", host_log.display()).into());
+        }
+        if log.contains("host: offering room") {
+            if !log.contains("player(s), with a password") {
+                return Err(format!("the host offered its game without its password, see {}", host_log.display()).into());
+            }
+            break;
+        }
+        if t.elapsed() > Duration::from_secs(90) {
+            return Err(format!("the host did not offer its game, see {}", host_log.display()).into());
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    // intro, main menu (ESC opens Quit -> No), down to Quick Match, pick the first hero; with a
+    // password: OK on the game (the list's only one) asks for it, type it, OK
     let mut joiners = Vec::new();
-    let keys = "--keys=6000:ESC,8000:ESC,9500:RETURN,10500:DOWN,11000:DOWN,11500:RETURN,14500:RETURN";
+    let mut keys = "--keys=6000:ESC,8000:ESC,9500:RETURN,10500:DOWN,11000:DOWN,11500:RETURN,14500:RETURN".to_string();
+    if !password.is_empty() {
+        keys += &format!(",17000:RETURN,17500:TEXT={password},18500:RETURN");
+    }
+    // (typed as characters: keys would type what this PC's keyboard layout makes of them)
+    let retry = if password.is_empty() { "RETURN".to_string() } else { format!("RETURN,WAIT300,TEXT={password},WAIT300,RETURN") };
     for i in 2..=n {
         joiners.push(spawn(
             &[
                 format!("--nickname=Player{i}"),
                 s.clone(),
-                keys.into(),
+                keys.clone(),
                 "--window_scale=1".into(),
                 format!("--window_x={}", (i - 1) % 2 * 680 + 20),
                 format!("--window_y={}", (i - 1) / 2 * 420 + 20),
@@ -122,9 +153,10 @@ pub fn lan_test(args: &[String]) -> R<()> {
         // a slow start (login, a busy PC) can make the hero screen come after the last key: Enter
         // again once every joiner's keys are done
         let s = t.elapsed().as_secs();
-        if s >= 16 && s % 4 == 2 {
+        let first = if password.is_empty() { 16 } else { 20 };
+        if s >= first && s % 4 == 2 {
             for &p in &joiners {
-                let _ = win::find(Some(p)).and_then(|w| win::send_keys(w, "RETURN"));
+                let _ = win::find(Some(p)).and_then(|w| win::send_keys(w, &retry));
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -290,11 +322,21 @@ mod win {
         })
     }
 
-    /// RETURN,DOWN,WAIT500,…: each key held 80 ms, 300 ms apart, posted to that window: it
-    /// need not have the focus, and no other window gets them (with several games open, or the
-    /// user typing elsewhere).
+    /// RETURN,DOWN,WAIT500,TEXT=abc,…: each key held 80 ms, 300 ms apart, posted to that window:
+    /// it need not have the focus, and no other window gets them (with several games open, or the
+    /// user typing elsewhere). TEXT= types its characters (WM_CHAR, no key: a key would type
+    /// what this PC's keyboard layout makes of it, e.g. a Slovak one's digit row gives accents).
     pub fn send_keys(w: Window, keys: &str) -> R<()> {
-        for k in keys.split(',').map(|k| k.trim().to_ascii_uppercase()).filter(|k| !k.is_empty()) {
+        for raw in keys.split(',').map(str::trim).filter(|k| !k.is_empty()) {
+            if raw.len() > 5 && raw[..5].eq_ignore_ascii_case("TEXT=") {
+                for ch in raw[5..].chars() {
+                    unsafe { PostMessageW(w.0, WM_CHAR, ch as usize, 1) };
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            let k = raw.to_ascii_uppercase();
             if let Some(ms) = k.strip_prefix("WAIT") {
                 std::thread::sleep(Duration::from_millis(ms.parse().unwrap_or(500)));
                 continue;

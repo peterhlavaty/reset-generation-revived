@@ -50,6 +50,13 @@ MULTIPLAYER (2-4 players over the internet, on a LAN or on one PC; nothing to se
      the next player. Esc stops hosting. The host plays too.
   After a match the host presses F5 again (the title bar says so) and the
   others choose Play Again.
+  A game only your friends can join: in step 1 go Down to PASSWORD, press
+  Enter, type a password (6 to 12 letters and digits; empty: none) and press
+  Enter. The game remembers it (host_password= in revived.ini; anything else
+  there offers no game until you type a password in the game). The
+  others see a padlock (*) at that game: Enter asks for the password. Older
+  versions of the game do not see such games. If the host sees "THE SERVER
+  CANNOT KEEP A PASSWORD", the server is older: host without a password.
 
   Where the games meet (server= in revived.ini):
     auto    (default) a game hosted on this network if there is one, else
@@ -73,7 +80,8 @@ MULTIPLAYER (2-4 players over the internet, on a LAN or on one PC; nothing to se
   host keeps their place for as long as the match runs (their turns time out
   meanwhile): that player starts the game again with the same name and
   chooses Quick Match. They go back into the same match, with the
-  same colour, hero and board. (If the host quits, the match ends for
+  same colour, hero and board (in a game with a password: choose YOUR SEAT
+  in the list and type the password). (If the host quits, the match ends for
   everyone.)
   To try it alone on one PC, start the game several times (the second one
   with another name: ResetGeneration --nickname=Bob).

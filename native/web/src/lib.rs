@@ -36,6 +36,8 @@ extern "C" {
     fn rg_web_clock() -> u32;
     fn rt_mem_init();
     fn rg_net_configure(server: *const c_char, nick: *const c_char);
+    fn rg_host_set_password(pw: *const c_char);
+    fn rg_host_password() -> *const c_char;
 }
 
 struct Game {
@@ -51,6 +53,8 @@ struct Game {
     held: Vec<c_int>,
     frame: u32, // engine frames run
     test: Test,
+    /// the hosted games' password last kept in localStorage
+    host_pw: String,
 }
 
 thread_local! {
@@ -163,6 +167,7 @@ async fn run() -> Result<(), JsValue> {
             held: Vec::new(),
             frame: 0,
             test: test_spec(),
+            host_pw: host_password(),
         })
     });
     status("");
@@ -186,6 +191,9 @@ fn online(doc: &web_sys::Document) -> Result<(), JsValue> {
     if let Some(s) = &storage {
         let _ = s.set_item(NICK, &nick);
     }
+    // the hosted games' password, as the host last set it (the picker's PASSWORD row)
+    let pw = storage.as_ref().and_then(|s| s.get_item(HOST_PW).ok().flatten()).unwrap_or_default();
+    unsafe { rg_host_set_password(CString::new(pw).unwrap_or_default().as_ptr()) };
     let server = param("server");
     let c = |s: &str| CString::new(s).unwrap_or_default();
     let server = c(if server.is_empty() { "online" } else { &server });
@@ -219,6 +227,24 @@ fn online(doc: &web_sys::Document) -> Result<(), JsValue> {
 }
 
 const NICK: &str = "rg-nick";
+const HOST_PW: &str = "rg-host-password";
+
+/// The hosted games' password as the game keeps it ("" none).
+fn host_password() -> String {
+    unsafe { std::ffi::CStr::from_ptr(rg_host_password()) }.to_string_lossy().into_owned()
+}
+
+/// Keeps the hosted games' password in localStorage when the host changed it.
+fn remember_host_password(g: &mut Game) {
+    let pw = host_password();
+    if pw == g.host_pw {
+        return;
+    }
+    if let Some(s) = window().local_storage().ok().flatten() {
+        let _ = if pw.is_empty() { s.remove_item(HOST_PW) } else { s.set_item(HOST_PW, &pw) };
+    }
+    g.host_pw = pw;
+}
 
 /// The relay's rule for names: 1 to 15 letters, digits or _.
 fn clean_nick(s: &str) -> String {
@@ -462,6 +488,7 @@ fn frame(g: &mut Game, now: f64) -> bool {
         g.offset = Some(offset - behind as f64);
     }
     if ticks > 0 {
+        remember_host_password(g);
         show(g);
     }
     sound(g, now);

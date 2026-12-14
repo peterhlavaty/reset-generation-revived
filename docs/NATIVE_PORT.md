@@ -127,10 +127,10 @@ window and [tinyaudio](https://crates.io/crates/tinyaudio) sound:
 * Next to the program: `data/` (the game data, pre-patched for 640×360 by
   `tools/rgtool/src/pakpatch.rs`; saves go there too, so the folder must be writable),
   `revived.ini` (`server=auto|online|lan|ws://…`, `nickname=`, `scale=fit|1|2|4`,
-  `fullscreen=`, `host_players=`, `host_hero=`; written on first start, `--key=value` arguments
-  override it), `ResetGeneration.log` (`--log=PATH` elsewhere), `README.txt` for players, and on
-  Windows `LAN-Setup.exe`. The game runs with `data/` as its current directory, so a folder name
-  with non-ASCII characters works.
+  `fullscreen=`, `host_players=`, `host_hero=`, `host_password=`; written on first start,
+  `--key=value` arguments override it), `ResetGeneration.log` (`--log=PATH` elsewhere),
+  `README.txt` for players, and on Windows `LAN-Setup.exe`. The game runs with `data/` as its
+  current directory, so a folder name with non-ASCII characters works.
 * Windows: borderless fullscreen on the window's monitor with F11 or Alt+Enter (remembered),
   the icon as an exe resource (llvm-mingw `windres`); one self-contained `.exe` (static CRT).
 * Online: joins games (Quick Match) like Android and hosts them: F5 in the main menu (or `host=auto`,
@@ -201,7 +201,8 @@ Install the debug APK by sideloading: copy `dist/ResetGeneration-Revived-<versio
 phone and open it (allow "install unknown apps" for the file manager), or
 `adb install -r dist/ResetGeneration-Revived-<version>.apk`.
 
-* NativeActivity with no Java code; min SDK 26 (Android 8), target 36; arm64-v8a + x86_64,
+* NativeActivity; no Java source: its one class (the soft keyboard's text, below) is DEX that
+  rgtool writes. Min SDK 26 (Android 8), target 36; arm64-v8a + x86_64,
   16 KB page-aligned native library.
 * Game data ships as assets and is copied to internal storage on first launch of each build
   (saves are kept). The paks are pre-patched for the 640×360 engine size (`pakpatch.rs`).
@@ -228,6 +229,53 @@ phone and open it (allow "install unknown apps" for the file manager), or
   comes without a character for one step but not its release, and its editor then repeats a
   held Backspace until the text is gone, so a release goes to the engine no sooner than two
   steps after its press.
+* **Whole words from a soft keyboard.** A soft keyboard commits text (suggestions, glide and
+  voice typing, an accent picked by a long press, paste) only into a view with an
+  `InputConnection`; served on the decor view it can only send key events, and text of more
+  than one character then comes as one `ACTION_MULTIPLE` event whose characters native code
+  cannot read. So while a field has the focus, a hidden 1×1 `EditText` (never drawn:
+  NativeActivity owns the surface) takes the keyboard. The APK's one class,
+  `com.appliedflux.resetgeneration.Ime` (a `Runnable` and `TextWatcher` whose four methods are
+  native, registered by `main.c`; rgtool writes it as `classes.dex`, `tools/rgtool/src/dex.rs`,
+  and the SDK's `dexdump` verifies it), adds, focuses and removes the EditText on the UI
+  thread; `afterTextChanged` turns each change of its text into Backspaces and characters (the
+  difference from what the field got, accents made plain by `plain_char`), which the game
+  thread hands the field in order, up to 32 a step and all of them before a key: a character
+  as `rg_key_text`, a Backspace as the AWT Backspace with its keyTyped `'\b'` (a press with a
+  character is not held back a step, so it keeps its place). The keyboard's Send/Go comes as
+  the Enter key; what comes after an Enter in the same text (the rest of a pasted text) is
+  dropped, as it would go to whatever has the focus next. Hardware keys that type (letters,
+  digits, punctuation, dead keys, and Ctrl/Alt/Meta, so Ctrl+V pastes and Ctrl+A selects) go
+  through the EditText too; Tab does nothing (it would move the focus off the EditText). A key
+  that reaches the field itself (arrows, Enter, Back, Forward Del, Del while the EditText is
+  empty) starts the EditText again after it: empty for an engine field, whose text cannot be
+  read. Such a key is a tap, its release right after its press: with the EditText focused the
+  keyboard app sees every key first and hands its release back through its connection, which
+  that restart ends (and Gboard keeps Del's release while the EditText is empty); a release
+  that does not come leaves the key held, and the engine's editor repeats a held Backspace or
+  arrow until the text is gone. The system's repeats of a held Del, Forward Del or arrow tap
+  again. A text field of the game's own (`rg_field_open` in `native/rt/engine.h`,
+  `rg_text_field()` 3, such as a hosted game's password) says what it holds, so its EditText
+  starts from that text, and again after each key that reached it; it takes at most the
+  field's `max` characters and only its `chars`, and a `secret` one gets a visible-password
+  keyboard without suggestions or learning, with Go. If the class does not load, the keys-only
+  path above stays (log: `ime: no com.appliedflux.resetgeneration.Ime`).
+
+  Verified (2026-12-14) on the Android 17 emulator with Gboard: a suggestion, a glided word and
+  an accent from a long press (ê arrives as e) reach the message; a run of punctuation from
+  `adb shell input text`; Forward Del, Del and Left mid-text edit at the cursor (one Del takes
+  one character); Ctrl+A then Del; Back puts the keyboard away and a tap on the game brings it
+  back; the touch controls and a hardware d-pad work after typing. In an online match against
+  the desktop game hosting on the public relay the messages arrived as typed. A test field of
+  the game's own (a temporary hook in `server.c`) got the password keyboard, its filter, Del,
+  Forward Del and its text after reopening on Android, and typed text and both deletes on the
+  desktop.
+  The password prompt (`native/rt/prompt.c`, docs/MULTIPLAYER.md) is such a field: `secret`,
+  letters and digits, at most 12. On the same emulator it brought up the password keyboard over
+  the lifted prompt, letters typed there and one picked with the d-pad (Up/Down, Right) made one
+  password, and a protected game was both joined (a wrong password refused, the right one
+  seated) and hosted (the password kept in `revived.ini`) against the desktop game on a local
+  relay.
 * **Drop button** (above Action): a tap that holds Ctrl for 700 ms by itself. The engine drops a
   piece when Ctrl has been held 500 ms (`FUN_100d4ed0` polls the key-down time), which is awkward
   on a touchscreen.
@@ -268,10 +316,11 @@ phone and open it (allow "install unknown apps" for the file manager), or
   a tick that draws nothing keeps the previous frame.
 * Audio: AAudio, the engine's 8 kHz mono mix resampled to the device rate.
 * Pause/resume freezes the engine clock so its 32 fps limiter does not race on resume.
-* Online: `files/revived.ini` in the app's internal storage holds `server=` and `nickname=`
-  (written on first launch with the build's default server and a random name); `net_debug=1`
-  there turns on `RT_NET_DEBUG` (an app has no environment to set it in). Every 1024 ticks the
-  log shows the engine's time per tick and how far it runs behind its 32 fps frame schedule.
+* Online: `files/revived.ini` in the app's internal storage holds `server=`, `nickname=`,
+  `host_players=` and `host_password=` (written on first launch with the build's default
+  server and a random name); `net_debug=1` there turns on `RT_NET_DEBUG` (an app has no
+  environment to set it in). Every 1024 ticks the log shows the engine's time per tick and how
+  far it runs behind its 32 fps frame schedule.
 
 ## Testing
 

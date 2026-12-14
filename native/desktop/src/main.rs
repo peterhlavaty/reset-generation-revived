@@ -33,11 +33,18 @@ extern "C" {
     fn rg_host_user_stopped() -> c_int;
     fn rg_host_status() -> *const c_char;
     fn rg_host_players() -> c_int;
+    fn rg_host_set_password(pw: *const c_char);
+    fn rg_host_password() -> *const c_char;
     fn rg_set_relay_starter(f: extern "C" fn(*const c_char) -> *const c_char);
 }
 
 fn cstr(s: &str) -> CString {
     CString::new(s.replace('\0', "")).unwrap()
+}
+
+/// The hosted games' password as the game keeps it (the picker's PASSWORD row), to remember it.
+fn host_password() -> String {
+    unsafe { std::ffi::CStr::from_ptr(rg_host_password()) }.to_string_lossy().into_owned()
 }
 
 /// revived.ini next to the executable (written with defaults on the first start), overridden by
@@ -50,9 +57,12 @@ struct Config {
     /// hosting (F5): player count, hero (a name or id, RANDOM, or empty: choose in the game)
     host_players: i32,
     host_hero: String,
+    /// the hosted games' password (6 to 12 letters and digits; empty: none; anything else offers
+    /// no game until the host sets another), remembered
+    host_password: String,
     /// test aids: host=auto hosts by itself (and again after each match, see AutoHost),
-    /// keys=T:KEY,... presses keys T ms after the start, window_x/window_y place the window, log=
-    /// writes the log there
+    /// keys=T:KEY,... presses keys T ms after the start (T:TEXT=abc types abc), window_x/window_y
+    /// place the window, log= writes the log there
     host: String,
     keys: String,
     window_pos: (Option<isize>, Option<isize>),
@@ -69,6 +79,7 @@ impl Config {
             fullscreen: false,
             host_players: 2,
             host_hero: String::new(),
+            host_password: String::new(),
             host: String::new(),
             keys: String::new(),
             window_pos: (None, None),
@@ -97,7 +108,10 @@ impl Config {
                      # hosting a game (F5 in the main menu): players 2-4 (remembered), hero (a name,\n\
                      # RANDOM, or empty: choose in the game)\n\
                      host_players={}\n\
-                     host_hero=\n",
+                     host_hero=\n\
+                     # a password for your hosted games (6 to 12 letters and digits; empty: none):\n\
+                     # only players who type it can join (set it in the game: F5, then PASSWORD)\n\
+                     host_password=\n",
                     c.server, c.nickname, c.scale, c.host_players
                 ),
             );
@@ -128,6 +142,7 @@ impl Config {
                 "fullscreen" => self.fullscreen = v.eq_ignore_ascii_case("true"),
                 "host_players" => self.host_players = v.parse().unwrap_or(2),
                 "host_hero" => self.host_hero = v.to_ascii_uppercase(),
+                "host_password" => self.host_password = v,
                 "host" => self.host = v,
                 "keys" => self.keys = v,
                 "window_x" => self.window_pos.0 = v.parse().ok(),
@@ -199,12 +214,18 @@ fn awt(k: Key) -> Option<c_int> {
     })
 }
 
-/// keys=T:KEY,... (a test aid): AWT key codes and when to press them (ms after the start).
+/// keys=T:KEY,... (a test aid): AWT key codes and when to press them (ms after the start);
+/// T:TEXT=abc types the characters abc (rg_key_text), given here as their negative codes. Keys
+/// at the same time keep their order.
 fn parse_keys(spec: &str) -> Vec<(u128, c_int)> {
     let mut out: Vec<(u128, c_int)> = spec
         .split(',')
-        .filter_map(|p| {
-            let (t, k) = p.trim().split_once(':')?;
+        .flat_map(|p| {
+            let Some((t, k)) = p.trim().split_once(':') else { return Vec::new() };
+            let Ok(t) = t.trim().parse::<u128>() else { return Vec::new() };
+            if let Some(text) = k.trim().strip_prefix("TEXT=") {
+                return text.bytes().filter(u8::is_ascii_graphic).map(|b| (t, -c_int::from(b))).collect();
+            }
             let code = match k.trim().to_ascii_uppercase().as_str() {
                 "ESC" => 27,
                 "RETURN" | "ENTER" => 10,
@@ -215,12 +236,15 @@ fn parse_keys(spec: &str) -> Vec<(u128, c_int)> {
                 "RIGHT" => 39,
                 "DOWN" => 40,
                 "F5" => 116,
-                k => i32::from_str_radix(k, 16).ok()?,
+                k => match i32::from_str_radix(k, 16) {
+                    Ok(code) => code,
+                    Err(_) => return Vec::new(),
+                },
             };
-            Some((t.trim().parse().ok()?, code))
+            vec![(t, code)]
         })
         .collect();
-    out.sort();
+    out.sort_by_key(|k| k.0);
     out
 }
 
@@ -440,6 +464,13 @@ mod platform {
         unsafe { GetKeyState(VK_MENU as i32) < 0 }
     }
 
+    /// Is AltGr down? Windows sends it as LeftCtrl and RightAlt together: that LeftCtrl is no Ctrl
+    /// (Ctrl is OK in the game's own text fields: AltGr+letter would answer them).
+    pub fn altgr_down() -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_RMENU};
+        unsafe { GetKeyState(VK_RMENU as i32) < 0 }
+    }
+
     /// The exe's icon (resource 1) on the window and its taskbar button.
     pub fn icon(hwnd: *mut std::ffi::c_void) {
         unsafe {
@@ -479,6 +510,9 @@ mod platform {
 mod platform {
     pub struct Saved;
     pub fn alt_down() -> bool {
+        false
+    }
+    pub fn altgr_down() -> bool {
         false
     }
     pub fn icon(_: *mut std::ffi::c_void) {}
@@ -531,6 +565,9 @@ fn main() {
     let mut frame = vec![0u32; W * H];
     let mut pcm = [0u8; 512];
     unsafe { rg_host_configure(cfg.host_players, cfg.hero()) };
+    unsafe { rg_host_set_password(cstr(&cfg.host_password).as_ptr()) };
+    let mut password = host_password();
+    let mut altgr_ctrl = false; // LeftCtrl is down as part of AltGr (not handed to the game)
     let mut keys = parse_keys(&cfg.keys);
     let start = std::time::Instant::now();
     let (mut title, mut players) = (String::new(), cfg.host_players);
@@ -541,8 +578,12 @@ fn main() {
         while keys.first().is_some_and(|k| k.0 <= t) {
             let (_, code) = keys.remove(0);
             unsafe {
-                rg_key(1, code);
-                rg_key(0, code);
+                if code < 0 {
+                    rg_key_text(-code);
+                } else {
+                    rg_key(1, code);
+                    rg_key(0, code);
+                }
             }
         }
         if let Some(a) = auto.as_mut() {
@@ -558,6 +599,11 @@ fn main() {
             players = p;
             Config::save(&exe_dir, "host_players", &p.to_string());
         }
+        let pw = host_password();
+        if pw != password {
+            Config::save(&exe_dir, "host_password", &pw);
+            password = pw;
+        }
         let alt = win.is_key_down(Key::LeftAlt) || win.is_key_down(Key::RightAlt) || platform::alt_down();
         let mut pressed = win.get_keys_pressed(KeyRepeat::No);
         // in the order they came: two letters typed fast can share a frame
@@ -567,6 +613,8 @@ fn main() {
                 full = !full;
                 platform::fullscreen(win.get_window_handle(), &mut saved, full);
                 Config::save(&exe_dir, "fullscreen", if full { "true" } else { "false" });
+            } else if k == Key::LeftCtrl && platform::altgr_down() {
+                altgr_ctrl = true; // AltGr's LeftCtrl: no Ctrl (its character comes as typed text)
             } else if let Some(c) = awt(k) {
                 unsafe { rg_key(1, c) };
                 // its character right after it: the engine joins the two by their time
@@ -588,6 +636,9 @@ fn main() {
             unsafe { rg_key_text(ch as c_int) };
         }
         for k in win.get_keys_released() {
+            if k == Key::LeftCtrl && std::mem::take(&mut altgr_ctrl) {
+                continue;
+            }
             if let Some(c) = awt(k) {
                 unsafe { rg_key(0, c) };
             }

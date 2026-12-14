@@ -25,6 +25,14 @@
  * Each hosted game is HOST_<nick>_<random n> with a random key: a room name that is taken gets a
  * new n, and the key lets this host (and only it) take its room back after its link came back.
  *
+ * A game may have a password (the picker's PASSWORD row, prompt.c; rg_host_set_password): it goes
+ * with every `serve` ("pw"), and the relay seats only players who give it (docs/MULTIPLAYER.md
+ * "Games with a password"). Such a game is offered only on a relay whose welcome says it keeps
+ * passwords ("lock"): an older one would seat anyone. The password is shown on the host's panels,
+ * never logged. One given that is not a password (revived.ini, --host_password, the browser's
+ * storage: not 6 to 12 letters and digits) offers no game until the host sets another: it must
+ * not become an open game unnoticed.
+ *
  * Test mode (rgtest --server URL ROOM): hosts by itself once the menu is up. */
 #ifdef _WIN32
 #define _CRT_RAND_S                      /* rand_s (stdlib.h): see host_random */
@@ -35,6 +43,7 @@
 #include "link.h"
 #include "net.h"
 #include "rt.h"
+#include "prompt.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,6 +79,13 @@ static uint32_t reserve_at;              /* when to send serve again (a refused 
 static int stopping;                     /* Back/Esc stopped this hosted game (the host screen is to leave) */
 static int user_stopped;                 /* the player ended the last hosting before its match (Back/Esc) */
 static uint32_t stop_since, host_acc;    /* host_acc: the LAN host screen's acceptor (0 = none) */
+static char host_pw[RG_PROMPT_MAX + 1];  /* the password for the next hosted game ("": none) */
+static char game_pw[RG_PROMPT_MAX + 1];  /* the hosted game's, sent with its serve */
+static char host_pw_given[64];           /* a password given that is not one ("": none): kept as given */
+static int game_pw_bad;                  /* the hosted game was to have that one: it is not offered */
+static int picker_row, pw_prompt;        /* the picker's row (0 players, 1 password); its prompt is open */
+static int relay_locks = -1;             /* the relay's welcome: 1 keeps passwords, 0 an older relay, -1 not yet */
+static int pw_blocked;                   /* not offered: this relay cannot keep the game's password */
 
 /* ------------------------------------------------------------------ randomness */
 /* Room numbers, the hosting key and a random host hero come from the host, never from the
@@ -125,7 +141,7 @@ static uint32_t tcall(uint32_t fn, uint32_t self, int n, uint32_t a0, uint32_t a
 
 /* ------------------------------------------------------------------ relay link (WebSocket) */
 typedef struct ev { struct ev *next; int kind, pid, len; uint8_t data[]; } ev;
-enum { EV_JOIN, EV_LEAVE, EV_LOST, EV_DATA, EV_CLOSED, EV_SEATS, EV_UP, EV_SERVING, EV_TAKEN };
+enum { EV_JOIN, EV_LEAVE, EV_LOST, EV_DATA, EV_CLOSED, EV_SEATS, EV_UP, EV_SERVING, EV_TAKEN, EV_WELCOME };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER, send_lock = PTHREAD_MUTEX_INITIALIZER;
 static ev *ev_head, *ev_tail;
@@ -184,23 +200,41 @@ static int json_int(const char *j, const char *key, int dflt) {
  * (on relays of every version); "running" tells a newer relay that its players were in a match. */
 static int held_names(char *out, size_t n);
 static void send_serve(void) {
-    char json[384];
+    char json[384], pw[32] = "";
+    const char *with = game_pw[0] ? ", with a password" : "";        /* the password itself is not logged */
+    if (game_pw[0]) snprintf(pw, sizeof pw, ",\"pw\":\"%s\"", game_pw);
     if (match_started) {
         /* held: whose seats we keep (a relay that restarted knows nothing of them, and can send
          * them back here when they come by Quick Match) */
         char names[160];
         held_names(names, sizeof names);
-        snprintf(json, sizeof json, "{\"t\":\"serve\",\"room\":\"%s\",\"key\":\"%s\",\"running\":true,\"held\":[%s]}", room, host_key, names);
-        host_log("host: serving room %s on %s again (match running; held: %s)", room, url, names[0] ? names : "none");
+        snprintf(json, sizeof json, "{\"t\":\"serve\",\"room\":\"%s\",\"key\":\"%s\",\"running\":true,\"held\":[%s]%s}", room, host_key, names, pw);
+        host_log("host: serving room %s on %s again (match running; held: %s)%s", room, url, names[0] ? names : "none", with);
     } else {
         /* name and hero: the joiners' lists show whose game it is; approve: the host starts it
          * (not in test mode: rgtest hosts start by themselves) */
-        snprintf(json, sizeof json, "{\"t\":\"serve\",\"room\":\"%s\",\"key\":\"%s\",\"players\":%d,\"name\":\"%s\",\"hero\":%d,\"approve\":%s}",
-                 room, host_key, remote_players, net_nickname(), host_hero <= 9 ? (int)host_hero : -1, test_mode ? "false" : "true");
-        host_log("host: offering room %s on %s for %d remote player(s)", room, url, remote_players);
+        snprintf(json, sizeof json, "{\"t\":\"serve\",\"room\":\"%s\",\"key\":\"%s\",\"players\":%d,\"name\":\"%s\",\"hero\":%d,\"approve\":%s%s}",
+                 room, host_key, remote_players, net_nickname(), host_hero <= 9 ? (int)host_hero : -1, test_mode ? "false" : "true", pw);
+        host_log("host: offering room %s on %s for %d remote player(s)%s", room, url, remote_players, with);
     }
     serve_sent = ws_send(1, json, strlen(json));
+    memset(json, 0, sizeof json);
+    memset(pw, 0, sizeof pw);
     served = 0;
+}
+
+/* serve, but a game with a password only once the relay's welcome said it keeps passwords: an
+ * older relay would offer it to everyone (EV_WELCOME serves it then) */
+static void try_serve(void) {
+    if (game_pw_bad) return;
+    if (game_pw[0] && relay_locks < 1) {
+        if (relay_locks == 0 && !pw_blocked) {
+            pw_blocked = 1;
+            host_log("host: the relay %s cannot keep a password: the game is not offered", url);
+        }
+        return;
+    }
+    send_serve();
 }
 
 /* a frame from the relay (op 1 text, 2 binary; msg NUL-terminated) */
@@ -227,6 +261,9 @@ static void on_relay_frame(int op, const uint8_t *msg, size_t len) {
             json_str((const char *)msg, "code", code, sizeof code);
             json_str((const char *)msg, "room", r, sizeof r);
             if (!strcmp(op, "serve") && !strcmp(code, "taken")) push_ev(EV_TAKEN, 0, r, (int)strlen(r) + 1);
+        } else if (!strcmp(t, "welcome")) {
+            /* "lock":true: it keeps games with a password (a name never holds a quote) */
+            push_ev(EV_WELCOME, strstr((const char *)msg, "\"lock\":true") != NULL, NULL, 0);
         } else if (getenv("RT_NET_DEBUG")) host_log("host: relay %s", (const char *)msg);
     } else if (len >= 2) {
         push_ev(EV_DATA, msg[0] | msg[1] << 8, msg + 2, (int)len - 2);
@@ -988,7 +1025,13 @@ static void start_serving(void) {
     serve_sent = served = 0;
     seats_clear();
     snprintf(host_key, sizeof host_key, "%016llx", (unsigned long long)host_random());
-    if (ws_up) send_serve();              /* hosting again on the open relay connection (else EV_UP) */
+    snprintf(game_pw, sizeof game_pw, "%s", host_pw);
+    game_pw_bad = host_pw_given[0] != 0;
+    if (game_pw_bad)
+        host_log("host: the password given for hosted games is not %d to %d letters or digits: the game is not offered (PASSWORD in the host picker)",
+                 RG_PROMPT_MIN, RG_PROMPT_MAX);
+    pw_blocked = 0;
+    if (ws_up) try_serve();               /* hosting again on the open relay connection (else EV_UP) */
     hosting = 1;
 }
 
@@ -1097,6 +1140,39 @@ void rg_host_configure(int players, int hero) {
     hero_default = hero < -2 || hero > 9 ? -2 : hero;
 }
 
+/* RG_PROMPT_MIN..RG_PROMPT_MAX letters and digits (the relay's rule), kept in capitals; blanks
+ * around them are left out, and nothing (or only blanks) is no password. Anything else is not a
+ * password: it is kept as it was given (rg_host_password gives it back, so the hosts keep it
+ * where it came from), and no game is offered until another is set (start_serving). */
+void rg_host_set_password(const char *pw) {
+    const char *a = pw ? pw : "", *b;
+    while (*a == ' ' || *a == '\t' || *a == '\r' || *a == '\n') a++;
+    for (b = a + strlen(a); b > a && (b[-1] == ' ' || b[-1] == '\t' || b[-1] == '\r' || b[-1] == '\n'); b--) {}
+    int n = (int)(b - a), ok = n == 0 || (n >= RG_PROMPT_MIN && n <= RG_PROMPT_MAX);
+    for (int i = 0; ok && i < n; i++)
+        ok = (a[i] >= 'A' && a[i] <= 'Z') || (a[i] >= 'a' && a[i] <= 'z') || (a[i] >= '0' && a[i] <= '9');
+    memset(host_pw, 0, sizeof host_pw);
+    memset(host_pw_given, 0, sizeof host_pw_given);
+    if (!ok) {
+        snprintf(host_pw_given, sizeof host_pw_given, "%s", pw);
+        host_log("host: the password given for hosted games is not %d to %d letters or digits: no game is "
+                 "offered until another is set (PASSWORD in the host picker)", RG_PROMPT_MIN, RG_PROMPT_MAX);
+        return;
+    }
+    for (int i = 0; i < n; i++) host_pw[i] = a[i] >= 'a' && a[i] <= 'z' ? (char)(a[i] - 32) : a[i];
+}
+
+const char *rg_host_password(void) { return host_pw_given[0] ? host_pw_given : host_pw; }
+
+/* the picker's password prompt answered (NULL: cancelled, the password stays) */
+static void picker_password(const char *pw) {
+    pw_prompt = 0;
+    picker_row = 0;
+    if (!pw) return;
+    rg_host_set_password(pw);
+    host_log("host: the next game %s", host_pw[0] ? "has a password" : "has no password");
+}
+
 /* The end screen has gone and the main menu is back: the host's Battle Stats come up. From
  * rg_server_pump, and from rg_server_key for a key that comes before the next pump: keys are
  * handed over before the tick, so a press right after the end screen (one meant for it) would
@@ -1120,6 +1196,7 @@ void rg_host_request(void) {
     if (picker || picking || serving || match_live()) { host_log("host: already hosting"); return; }
     if (!rg_host_can_start()) { host_log("host: hosting starts from the main menu"); return; }
     picker = picker_default;
+    picker_row = 0;
     host_log("host: choosing the number of players");
 }
 
@@ -1143,9 +1220,11 @@ const char *rg_host_status(void) {
     case 1: return "Host a game: number of players";
     case 2: return "Hosting: choose your hero (Back = cancel)";
     case 3:
-        if (!ws_up && no_relay) snprintf(status, sizeof status, "Cannot host: no server (no internet, and this device cannot run a LAN relay)%s", stop);
+        if (game_pw_bad) snprintf(status, sizeof status, "Hosting: the password is not %d to %d letters or digits; the game is not offered%s", RG_PROMPT_MIN, RG_PROMPT_MAX, stop);
+        else if (!ws_up && no_relay) snprintf(status, sizeof status, "Cannot host: no server (no internet, and this device cannot run a LAN relay)%s", stop);
         else if (!ws_up) snprintf(status, sizeof status, "Hosting: connecting to the server...%s", stop);
         else if (starting) snprintf(status, sizeof status, "Hosting: starting the game, %d/%d players are in%s", n + 1, wanted + 1, stop);
+        else if (pw_blocked) snprintf(status, sizeof status, "Hosting: this server cannot keep a password; the game is not offered%s", stop);
         else if (!served && !nseated) snprintf(status, sizeof status, "Hosting: offering the game...%s", stop);
         else if (nseated && start_sel > 0 && start_sel <= nseated) snprintf(status, sizeof status, "Hosting: OK/Enter removes %s from your game", seat_name[start_sel - 1]);
         else if (nseated >= wanted) snprintf(status, sizeof status, "Hosting: all players are in, OK/Enter starts the game");
@@ -1191,10 +1270,18 @@ int rg_server_key(int down, int k) {
     if (k >= 0 && k < 256) held[k] = 1;
     int n = picker;
     switch (k) {
-    case 37: case 40: n--; break;                                   /* left, down */
-    case 39: case 38: n++; break;                                   /* right, up */
+    case 38: case 40: picker_row = k == 40; return 1;              /* up, down: the row */
+    case 37: n--; break;                                            /* left */
+    case 39: n++; break;                                            /* right */
     case '2': case '3': case '4': n = k - '0'; break;
-    case 10: case 32: case 17:                                      /* enter, space, ctrl: continue */
+    case 10: case 32: case 17:                                      /* enter, space, ctrl */
+        if (picker_row == 1) {                                      /* the password: typed in the prompt */
+            pw_prompt = 1;
+            char note[64];
+            snprintf(note, sizeof note, "%d TO %d LETTERS OR DIGITS - NONE: LEAVE IT EMPTY", RG_PROMPT_MIN, RG_PROMPT_MAX);
+            rg_prompt_open("PASSWORD FOR YOUR GAME", note, rg_host_password(), 1, picker_password);
+            return 1;                                               /* its release: held[] */
+        }
         held[k] = 0;                                                /* swallow_key (repeats too) */
         picker_default = picker;
         picker = 0;
@@ -1245,7 +1332,9 @@ static void draw_start_panel(uint32_t *buf, int w, int h) {
         rt_draw_text_centred(buf, w, h, y + bh - 4 * u - 2, 1, test_mode ? "" : "BACK/ESC: STOP HOSTING", pale);
         return;
     }
-    snprintf(line, sizeof line, "%d OF %d PLAYERS ARE IN (WITH YOU)", nseated + 1, remote_players + 1);
+    snprintf(line, sizeof line, "%d OF %d PLAYERS ARE IN (WITH YOU)   PASSWORD: %s", nseated + 1, remote_players + 1, game_pw);
+    if (!game_pw[0] || rt_text_width(line, 1) > bw - 4 * u)
+        snprintf(line, sizeof line, "%d OF %d PLAYERS ARE IN (WITH YOU)", nseated + 1, remote_players + 1);
     rt_draw_text_centred(buf, w, h, y + 10 * u, 1, line, pale);
     int full = nseated >= remote_players;
     for (int i = 0; i < items; i++) {
@@ -1345,11 +1434,26 @@ const uint32_t *rg_server_compose(const uint32_t *fb, int w, int h) {
         char line[96];
         rt_draw_panel(buf, w, h, x, y, bw, bh);
         rt_draw_text_centred(buf, w, h, y + 4 * u, sc + 1, "YOUR GAME", gold);
-        if (!ws_up && no_relay) snprintf(line, sizeof line, "CANNOT HOST: NO SERVER");
+        if (game_pw_bad) snprintf(line, sizeof line, "THE PASSWORD IS NOT VALID");
+        else if (!ws_up && no_relay) snprintf(line, sizeof line, "CANNOT HOST: NO SERVER");
         else if (!ws_up) snprintf(line, sizeof line, "CONNECTING TO THE SERVER...");
+        else if (pw_blocked) snprintf(line, sizeof line, "THE SERVER CANNOT KEEP A PASSWORD");
         else if (!served) snprintf(line, sizeof line, "OFFERING THE GAME...");
         else snprintf(line, sizeof line, "WAITING FOR PLAYERS: %d OF %d", remote_connected() + 1, remote_players + 1);
+        rt_text_fit(line, sc, bw - 4 * u);
         rt_draw_text_centred(buf, w, h, y + 14 * u, sc, line, white);
+        if (game_pw_bad) {
+            char fix[2][64];
+            snprintf(fix[0], sizeof fix[0], "BACK/ESC, THEN PASSWORD: %d TO %d LETTERS OR DIGITS", RG_PROMPT_MIN, RG_PROMPT_MAX);
+            snprintf(fix[1], sizeof fix[1], "PASSWORD: %d TO %d LETTERS OR DIGITS", RG_PROMPT_MIN, RG_PROMPT_MAX);
+            rt_draw_text_centred(buf, w, h, y + 21 * u, 1, rt_text_width(fix[0], 1) <= bw - 4 * u ? fix[0] : fix[1], 0xff7860);
+        } else if (pw_blocked) {
+            static const char *const again[] = {"BACK/ESC, THEN HOST AGAIN WITHOUT A PASSWORD", "HOST AGAIN WITHOUT A PASSWORD"};
+            rt_draw_text_centred(buf, w, h, y + 21 * u, 1, rt_text_width(again[0], 1) <= bw - 4 * u ? again[0] : again[1], 0xff7860);
+        } else if (game_pw[0]) {
+            snprintf(line, sizeof line, "PASSWORD: %s", game_pw);
+            rt_draw_text_centred(buf, w, h, y + 21 * u, 1, line, gold);
+        }
         rt_draw_text_centred(buf, w, h, y + bh - 9 * u, 1, "THE OTHERS CHOOSE QUICK MATCH, THEN YOUR GAME", pale);
         rt_draw_text_centred(buf, w, h, y + bh - 4 * u - 2, 1, test_mode ? "" : "BACK/ESC: STOP HOSTING", pale);
         const char *s = rg_host_status();                           /* status line at the top */
@@ -1358,7 +1462,7 @@ const uint32_t *rg_server_compose(const uint32_t *fb, int w, int h) {
         return buf;
     }
     int u = h / 90 < 2 ? 2 : h / 90;                                /* 4 px at 360 rows */
-    int bw = w - 4 * u < 110 * u ? w - 4 * u : 110 * u, bh = 58 * u;
+    int bw = w - 4 * u < 110 * u ? w - 4 * u : 110 * u, bh = 70 * u;
     if (bh > h - 2 * u) bh = h - 2 * u;
     int x = (w - bw) / 2, y = (h - bh) / 2;
     rt_draw_panel(buf, w, h, x, y, bw, bh);
@@ -1368,13 +1472,25 @@ const uint32_t *rg_server_compose(const uint32_t *fb, int w, int h) {
     char d[2] = {(char)('0' + picker), 0};
     int big = 3 * sc + 1, cy = y + 26 * u;
     rt_draw_text_centred(buf, w, h, cy - 7 * big / 2, big, d, white);
-    if (picker > 2) triangle(buf, w, h, w / 2 - 14 * u, cy, -1, 3 * u, gold);
-    if (picker < 4) triangle(buf, w, h, w / 2 + 14 * u, cy, 1, 3 * u, gold);
+    const uint32_t dim = 0x8088a8;
+    if (picker > 2) triangle(buf, w, h, w / 2 - 14 * u, cy, -1, 3 * u, picker_row ? dim : gold);
+    if (picker < 4) triangle(buf, w, h, w / 2 + 14 * u, cy, 1, 3 * u, picker_row ? dim : gold);
     char line[80];
     snprintf(line, sizeof line, "YOU + %d OTHER PLAYER%s", picker - 1, picker == 2 ? "" : "S");
     rt_draw_text_centred(buf, w, h, y + 37 * u, sc, line, pale);
-    rt_draw_text_centred(buf, w, h, y + 44 * u, 1, "THE OTHERS CHOOSE QUICK MATCH, THEN YOUR GAME", pale);
-    rt_draw_text_centred(buf, w, h, y + 50 * u, 1, "LEFT/RIGHT: CHANGE   OK/ENTER: CONTINUE   BACK/ESC: CANCEL", pale);
+    /* the PASSWORD row (Down): OK types it in the prompt (prompt.c) */
+    int py = y + 44 * u;
+    if (picker_row) rt_fill_rect(buf, w, h, x + 3 * u, py, x + bw - 3 * u, py + 6 * u - u, 0x34468a);
+    snprintf(line, sizeof line, "PASSWORD: %s", host_pw_given[0] ? "NOT VALID" : host_pw[0] ? host_pw : "NONE");
+    rt_draw_text_centred(buf, w, h, py + (5 * u - 7 * sc) / 2, sc, line, host_pw_given[0] ? 0xff7860 : host_pw[0] ? gold : picker_row ? white : dim);
+    rt_draw_text_centred(buf, w, h, y + 53 * u, 1, "THE OTHERS CHOOSE QUICK MATCH, THEN YOUR GAME", pale);
+    if (picker_row) {
+        rt_draw_text_centred(buf, w, h, y + 59 * u, 1, "OK/ENTER: TYPE THE PASSWORD   UP: NUMBER OF PLAYERS", pale);
+        rt_draw_text_centred(buf, w, h, y + 64 * u, 1, "BACK/ESC: CANCEL", pale);
+    } else {
+        rt_draw_text_centred(buf, w, h, y + 59 * u, 1, "LEFT/RIGHT: CHANGE   DOWN: PASSWORD", pale);
+        rt_draw_text_centred(buf, w, h, y + 64 * u, 1, "OK/ENTER: CONTINUE   BACK/ESC: CANCEL", pale);
+    }
     return buf;
 }
 
@@ -1435,6 +1551,8 @@ void rg_server_pump(void) {
      * dialog of the engine, an invitation), and its keys go to that again. */
     if (picker && !can_host_here()) {
         picker = 0;
+        if (pw_prompt) rg_prompt_close();
+        pw_prompt = 0;
         host_log("host: the main menu went away; host picker closed");
     }
     /* The host's Battle Stats (take_battle_stats) come up once the main menu is back after the
@@ -1482,7 +1600,7 @@ void rg_server_pump(void) {
     if (ws_up && now - last_ping > 15000) { last_ping = now; ws_send(1, "{\"t\":\"ping\"}", 12); }
     if (reserve_at && (int32_t)(now - reserve_at) >= 0) {
         reserve_at = 0;
-        if (serving && ws_up) send_serve();
+        if (serving && ws_up) try_serve();
     }
     /* Back/Esc before the host screen was up, and it never came (the main menu went away): the
      * relay is told here; should the screen still come, it leaves at once (acc_set_controller) */
@@ -1536,7 +1654,12 @@ void rg_server_pump(void) {
             if (serving && !match_started) seats_update((const char *)e->data);
             free(e);
         } else if (e->kind == EV_UP) {
-            if (serving && !serve_sent) send_serve();       /* the same room and key: it is ours again */
+            relay_locks = -1;                               /* until its welcome */
+            if (serving && !serve_sent) try_serve();        /* the same room and key: it is ours again */
+            free(e);
+        } else if (e->kind == EV_WELCOME) {
+            relay_locks = e->pid;
+            if (serving && !serve_sent) try_serve();        /* a game with a password waited for it */
             free(e);
         } else if (e->kind == EV_SERVING) {
             if (serving && !strcmp((const char *)e->data, room)) served = 1;
@@ -1561,6 +1684,8 @@ void rg_server_pump(void) {
             seats_clear();
             serve_sent = served = 0;
             reserve_at = 0;
+            relay_locks = -1;                               /* the next relay says again (its welcome) */
+            pw_blocked = 0;
             pthread_mutex_lock(&send_lock);
             rt_link *l = ws;
             ws = NULL;

@@ -5,6 +5,7 @@
 #include "net.h"
 #include "server.h"
 #include "lobby.h"
+#include "prompt.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -161,12 +162,17 @@ int rg_tick(void) {
     return r;
 }
 
-const uint32_t *rg_pixels(void) { return rg_lobby_compose(rg_server_compose((const uint32_t *)(M + fb), W, H), W, H); }
+const uint32_t *rg_pixels(void) {
+    const uint32_t *px = rg_lobby_compose(rg_server_compose((const uint32_t *)(M + fb), W, H), W, H);
+    return rg_prompt_compose(px, W, H);
+}
 
 /* Same arguments the Java host passed (java.awt.event.KeyEvent): Ctrl is KEY_LOCATION_LEFT (2),
- * other keys STANDARD (1); the key char is the character for Enter/Esc, CHAR_UNDEFINED otherwise. */
+ * other keys STANDARD (1); the key char is the character for Enter/Esc, CHAR_UNDEFINED otherwise.
+ * A password prompt (prompt.c) takes every key while it is open. */
 void rg_key(int down, int keycode) {
-    if (!rg_server_key(down, keycode) && !rg_lobby_key(down, keycode)) rg_engine_key(down, keycode);
+    if (!rg_prompt_key(down, keycode) && !rg_server_key(down, keycode) && !rg_lobby_key(down, keycode))
+        rg_engine_key(down, keycode);
     else if (down) typed_ms = 0;
 }
 
@@ -192,11 +198,39 @@ void rg_engine_key(int down, int keycode) {
     call(down ? x_key_down : x_key_up, 6, env, listener_obj, t, (uint32_t)keycode, chr, loc);
 }
 
+/* ------------------------------------------------------------------ the game's own text fields */
+/* (engine.h) What is typed goes to the open field instead of the engine: the press it came with
+ * went to the field's owner (rg_key asks it first), so the engine has no press to join it to. */
+static const rg_field *field;            /* the open one, NULL none */
+static unsigned field_serial;
+
+void rg_field_open(const rg_field *f) {
+    field = f;
+    field_serial++;
+}
+
+void rg_field_close(const rg_field *f) {
+    if (field == f) field = NULL;
+}
+
+const rg_field *rg_field_now(void) { return field; }
+unsigned rg_field_serial(void) { return field_serial; }
+
+/* 1 = a field of the game's own is open, so ch is its: put() gets it if the field takes it */
+static int field_char(int ch) {
+    if (!field) return 0;
+    const char *t = field->text ? field->text() : "";
+    if (ch >= 0x20 && ch <= 0x7e && (!field->chars || strchr(field->chars, ch)) && (int)strlen(t) < field->max && field->put)
+        field->put(ch);
+    return 1;
+}
+
 /* The engine's text fields (the in-match message) read text only from AWT's keyTyped. Its
  * listener (0x10001c60) joins a typed character to the queued press with the same timestamp and
  * drops it if there is none, so it carries that press's time. rgtest never calls it, so the
  * oracle's key events stay as they were. */
 void rg_key_char(int ch) {
+    if (field_char(ch)) { typed_ms = 0; return; }
     if (!typed_ms || ch <= 0 || ch > 0xff) return;
     if (typed_key >= 0 && typed_key < 256) key_chr[typed_key] = (uint16_t)ch;
     call(x_key_typed, 4, env, listener_obj, typed_ms, (uint32_t)ch);
@@ -208,7 +242,7 @@ void rg_key_char(int ch) {
  * cannot bind (0x10051c20), with the character joined to its press. Only the text field's key
  * handler (0x100e2e20) acts on it: it inserts the character of any press that has one. */
 void rg_key_text(int ch) {
-    if (ch < 0x20 || ch > 0x7e) return;
+    if (ch < 0x20 || ch > 0x7e || field_char(ch)) return;
     rg_key(1, 0x2c);
     rg_key_char(ch);
     rg_key(0, 0x2c);
@@ -253,8 +287,10 @@ static int input_listener(uint32_t dev, uint32_t vt) {
 /* A text field (the editor, 0x100e3030) takes raw keys only while it has the focus: focusing it
  * (0x100e3090) registers its key listener (vtable 0x10188f3c, handler 0x100e2e20), blurring it
  * (0x100e3100) removes it. The in-match message menu (0x100c28c0, message_menu.xml) registers its
- * action listener (vtable 0x101870e8) while it is open (0x1008ddc0). */
+ * action listener (vtable 0x101870e8) while it is open (0x1008ddc0). A field of the game's own
+ * (rg_field_open) is drawn over all of that and takes the keys, so it comes first. */
 int rg_text_field(void) {
+    if (field) return 3;
     if (!env || !input_listener(0x24, 0x10188f3c)) return 0;
     return input_listener(0x20, 0x101870e8) ? 2 : 1;
 }

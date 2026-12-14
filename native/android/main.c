@@ -1,4 +1,6 @@
-/* Android host for the recompiled Reset Generation engine (NativeActivity, no Java code).
+/* Android host for the recompiled Reset Generation engine (NativeActivity; the only Java class,
+ * for the soft keyboard's text, is written by rgtool as DEX with native methods: see "the soft
+ * keyboard's text" below).
  *
  * - Game data ships as APK assets and is copied to internal storage on the first run of each
  *   APK build (the engine does ordinary file I/O and writes its saves next to the data).
@@ -7,8 +9,9 @@
  *   is 2x that height at the screen's aspect ratio; the game is scaled 2x into the middle and
  *   the touch controls live in the side bars, so they never cover the playfield.
  * - Input: on-screen d-pad + Action/Select/Back, hardware keyboards and gamepads, Back key. The
- *   engine's text fields (the in-match message) type what keys type and bring up the soft
- *   keyboard (JNI: KeyCharacterMap, InputMethodManager).
+ *   text fields (the engine's: the in-match message; the game's own, engine.h rg_field: a
+ *   game's password) type what keys type and bring up the soft keyboard, whose words reach them
+ *   through a hidden EditText (JNI: KeyCharacterMap, InputMethodManager, EditText).
  * - Audio: AAudio stream fed from the engine's 8 kHz mono mixer.
  * - Pausing (home, screen off) freezes the engine clock so its frame limiter does not try to
  *   catch up on resume. */
@@ -87,12 +90,17 @@ static void set_paused(int p) {
  * touch the engine and the host state. The engine boots once, by the first owner that has a
  * window; another activity takes it over when it gains focus (it is the one the user sees),
  * when it gets a window while the owner has none, or when the owner is destroyed. */
+struct ime_slot;
+
 typedef struct activity {
     struct android_app *app;
     int focused;                        /* this activity's own focus */
     struct activity *next;
     JNIEnv *env;                        /* its android_main thread's, attached there (text input) */
     int ime;                            /* the soft keyboard was asked for: a text field had the focus */
+    int ime_kind;                       /* the kind of field it was asked for (rg_text_field) */
+    unsigned ime_serial;                /* kind 3: which opening of the game's own field (rg_field_serial) */
+    struct ime_slot *ims;             /* its hidden EditText's state (NULL: no Ime class, keys only) */
 } activity;
 
 /* The engine lock is a ticket lock (first come, first served): the owner's thread takes it
@@ -354,7 +362,8 @@ static uint64_t last_pad_input;
 static int pointer_button[16];           /* which button each touch pointer holds (-1 none) */
 /* the soft keyboard over a text field (see ime_follow) */
 #define LIFT_MAX (228 * SCALE)           /* the message dialog's top edge (game row 228) at the screen's top */
-static int lift;                         /* buffer rows the image is moved up (0: no keyboard; no touch controls while > 0) */
+static int lift;                         /* buffer rows the image is moved up */
+static int kb;                           /* buffer rows the soft keyboard covers (0: none; no touch controls while > 0) */
 static int ime_tap;                      /* a tap on the game while a text field has the focus: keyboard again */
 static int send_pending;                 /* Enter in the message: Up went to Send, Enter follows after the next step */
 
@@ -506,7 +515,7 @@ static void mask_text(float cx, int y, int sc, const char *s, int alpha) {
 }
 
 static void build_mask(void) {
-    unsigned key = (unsigned)(controls_visible && !lift) | (unsigned)bw << 1;
+    unsigned key = (unsigned)(controls_visible && !kb) | (unsigned)bw << 1;
     int host_on = host_button_on();
     for (int i = 0; i < NB; i++) key = key * 31 + (unsigned)buttons[i].down;
     key = key * 31 + (unsigned)host_on;
@@ -516,7 +525,7 @@ static void build_mask(void) {
     free(mask);
     mask = (uint8_t *)calloc((size_t)bw * BH, 1);
     for (int y = 0; y < BH; y++) { mask_y0[y] = bw; mask_y1[y] = -1; }
-    if (!controls_visible || lift) return;
+    if (!controls_visible || kb) return;
     for (int i = 0; i < NB; i++) {
         if (i == B_HOST && !host_on) continue;
         button *b = &buttons[i];
@@ -698,11 +707,11 @@ static jobject decor_view(JNIEnv *env, jobject act) {
     return jx(env) ? NULL : decor;
 }
 
-/* The character key event ev types (0 none, a dead key too), from its device's key map with its
- * modifier state: Shift, Caps Lock, AltGr and the layout chosen for a hardware keyboard apply.
- * The soft keyboard's characters and adb's `input text` come as key events of the virtual
- * keyboard (device -1). */
-static int key_char(JNIEnv *env, const AInputEvent *ev) {
+/* The character key event ev types (0 none, < 0 a dead key: KeyCharacterMap.COMBINING_ACCENT set),
+ * from its device's key map with its modifier state: Shift, Caps Lock, AltGr and the layout
+ * chosen for a hardware keyboard apply. The soft keyboard's characters and adb's `input text`
+ * come as key events of the virtual keyboard (device -1) while no EditText takes them. */
+static int key_get(JNIEnv *env, const AInputEvent *ev) {
     if (!env) return 0;
     if ((*env)->PushLocalFrame(env, 8) < 0) { jx(env); return 0; }
     int ch = 0;
@@ -714,12 +723,18 @@ static int key_char(JNIEnv *env, const AInputEvent *ev) {
         if (jx(env)) map = (*env)->CallStaticObjectMethod(env, kc, load, (jint)-1);   /* device gone: the virtual one */
         if (map && !jx(env)) {
             ch = (*env)->CallIntMethod(env, map, get, (jint)AKeyEvent_getKeyCode(ev), (jint)AKeyEvent_getMetaState(ev));
-            if (jx(env) || ch < 0) ch = 0;   /* < 0: COMBINING_ACCENT, a dead key */
+            if (jx(env)) ch = 0;
         }
     }
     jx(env);
     (*env)->PopLocalFrame(env, NULL);
     return ch;
+}
+
+/* the character ev types, 0 for none and for a dead key */
+static int key_char(JNIEnv *env, const AInputEvent *ev) {
+    int ch = key_get(env, ev);
+    return ch < 0 ? 0 : ch;
 }
 
 /* The engine's font has printable ASCII only: an accented Latin letter (Slovak, Czech, German
@@ -808,33 +823,542 @@ static int ime_cover(activity *a, int *h) {
     return cover;
 }
 
-/* The soft keyboard follows the engine's text fields: asked for when one gets the focus, sent
- * away when none has it. While it is up the image moves up by the rows it covers (lift, at most
- * until the message dialog's top reaches the screen's), so the field stays in sight above it,
- * and the touch controls are off. A field that keeps the focus after the player closed the
- * keyboard (Back) gets it again with a tap on the game. Engine lock held, after an engine step. */
+/* ------------------------------------------------------------------ the soft keyboard's text */
+/* A soft keyboard commits whole words (suggestions, glide and voice typing, an accent picked by a
+ * long press, paste) only into a view with an InputConnection. Served on the decor view (above)
+ * it can only send key events, and text of more than one character then comes as one
+ * ACTION_MULTIPLE event whose characters a native app cannot read. So while a text field has the
+ * focus, an EditText takes the keyboard's input: 1x1 at the window's top-left and never seen
+ * (NativeActivity owns the window's surface, the views are not drawn), added to the window when
+ * a field gets the focus and removed when it loses it (the keyboard's connection goes with it, so
+ * keys are keys again). What changes in its text goes to the field as the characters typed and
+ * Backspaces (the difference from what was sent before, ui_text); the keyboard's Send/Go comes
+ * to on_input as the Enter key (TextView's default for an editor action other than Done).
+ *
+ * The framework calls back into the APK's only class, written as DEX by rgtool
+ * (tools/rgtool/src/dex.rs): com.appliedflux.resetgeneration.Ime, a Runnable and TextWatcher
+ * whose methods are this file's (RegisterNatives). Its run() (posted with runOnUiThread) and
+ * afterTextChanged run on the UI thread and talk to the game thread through an ime_slot under
+ * ime_mu; the game thread never waits for the UI thread. Without the class (it did not load)
+ * the keyboard is asked for on the decor view as before (ime_request).
+ *
+ * The EditText's text stands for the field's text before its cursor. An engine field's own text
+ * cannot be read, so its EditText starts empty and edits go on from wherever its cursor is; the
+ * game's own field (kind 3, engine.h rg_field) says what it holds, so its EditText starts with
+ * that (the seed) and the keyboard can delete it too. Whenever a key reaches the field directly
+ * (an arrow, Enter, a typed key the EditText did not see), the EditText starts again: empty, or
+ * from the game's field's text as that key left it.
+ *
+ * At most IME_SLOTS activities of a process get an EditText (a slot and its global references
+ * stay with an activity that is gone): the activity is singleTask and the process ends with its
+ * last activity (leave), so it is normally one. */
+#define IME_CLASS "com.appliedflux.resetgeneration.Ime"
+#define IME_SLOTS 8                      /* activities of a process that get one (a slot is never reused) */
+#define IME_OPS 1024                     /* edits waiting for the game thread */
+#define IME_TEXT 255                     /* the most characters a field gets from the EditText */
+
+typedef struct ime_slot {
+    jobject obj, act;                    /* global: the Ime object, its activity (set before `used`) */
+    /* guarded by ime_mu */
+    int used;
+    int want, kind, max_len, secret;     /* the session the game thread asks for (0: none), its field */
+    char chars[96];                      /* the characters that field takes ("": all printable ASCII) */
+    char seed[IME_TEXT + 1];             /* the text its EditText starts with (kind 3: the field's) */
+    int show, reset, posted;             /* asked: the keyboard again, a text from the seed; run() is on its way */
+    int ui_session, ui_len, ui_focused;  /* the UI thread's: its session, the text's length, the focus */
+    struct { int session, op; } ops[IME_OPS];   /* op: a character, 8 Backspace, 10 Enter */
+    unsigned op_r, op_w;
+    int lost;                            /* edits dropped (the game thread did not keep up) */
+    /* UI thread only */
+    jobject et;                          /* global: the EditText (from the first session on) */
+    int et_session, tries;
+    int setting;                         /* the text is being set (ui_set): no edit, only the shadow follows */
+    char et_chars[96];                   /* the session's chars (copied from chars when it starts) */
+    char shadow[IME_TEXT];               /* the text as the field got it (plain characters) */
+    int shadow_n, shadow_nl;             /* its length; whether the EditText's text ends with a line break */
+} ime_slot;
+
+static pthread_mutex_t ime_mu = PTHREAD_MUTEX_INITIALIZER;
+static ime_slot ime_slots[IME_SLOTS];
+static int map_key(int32_t code);
+static void ime_drain(activity *a, int max);
+
+/* a method of a framework class, NULL if it has none */
+static jmethodID jm(JNIEnv *env, const char *cls, const char *name, const char *sig) {
+    jclass c = (*env)->FindClass(env, cls);
+    jmethodID m = c ? (*env)->GetMethodID(env, c, name, sig) : NULL;
+    if (jx(env)) m = NULL;
+    if (c) (*env)->DeleteLocalRef(env, c);
+    return m;
+}
+
+static jobject ime_imm(JNIEnv *env, jobject act) {   /* InputMethodManager (local) or NULL */
+    jmethodID gs = jm(env, "android/content/Context", "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;");
+    jstring name = gs ? (*env)->NewStringUTF(env, "input_method") : NULL;
+    jobject imm = name ? (*env)->CallObjectMethod(env, act, gs, name) : NULL;
+    return jx(env) ? NULL : imm;
+}
+
+/* UI thread: the slot of an Ime object, NULL if none */
+static ime_slot *ime_find(JNIEnv *env, jobject self) {
+    for (int i = 0; i < IME_SLOTS; i++) {
+        pthread_mutex_lock(&ime_mu);
+        int used = ime_slots[i].used;
+        pthread_mutex_unlock(&ime_mu);
+        if (used && (*env)->IsSameObject(env, ime_slots[i].obj, self)) return &ime_slots[i];
+    }
+    return NULL;
+}
+
+/* UI thread, ime_mu held: an edit for the game thread */
+static void ime_push(ime_slot *s, int op) {
+    if (s->op_w - s->op_r >= IME_OPS) { s->lost++; return; }
+    s->ops[s->op_w % IME_OPS].session = s->et_session;
+    s->ops[s->op_w % IME_OPS].op = op;
+    s->op_w++;
+}
+
+/* UI thread: the keyboard did not come (the view had no size or focus yet): run() again soon */
+static void ui_retry(JNIEnv *env, ime_slot *s) {
+    if (++s->tries > 20) { host_log("ime: the keyboard did not come"); return; }
+    jmethodID pd = jm(env, "android/view/View", "postDelayed", "(Ljava/lang/Runnable;J)Z");
+    if (pd) (*env)->CallBooleanMethod(env, s->et, pd, s->obj, (jlong)50);
+    jx(env);
+    pthread_mutex_lock(&ime_mu);
+    s->show = 1;
+    pthread_mutex_unlock(&ime_mu);
+}
+
+/* UI thread: the EditText takes the focus and the keyboard comes up for it (flags 0: an explicit
+ * request, honoured in landscape too) */
+static void ui_show(JNIEnv *env, ime_slot *s) {
+    jmethodID rf = jm(env, "android/view/View", "requestFocus", "()Z");
+    jboolean focus = rf ? (*env)->CallBooleanMethod(env, s->et, rf) : JNI_FALSE;
+    if (jx(env)) focus = JNI_FALSE;
+    jobject imm = focus ? ime_imm(env, s->act) : NULL;
+    jmethodID ss = imm ? jm(env, "android/view/inputmethod/InputMethodManager", "showSoftInput", "(Landroid/view/View;I)Z") : NULL;
+    jboolean shown = ss ? (*env)->CallBooleanMethod(env, imm, ss, s->et, 0) : JNI_FALSE;
+    if (jx(env)) shown = JNI_FALSE;
+    pthread_mutex_lock(&ime_mu);
+    s->ui_focused = focus == JNI_TRUE;
+    pthread_mutex_unlock(&ime_mu);
+    if (shown == JNI_TRUE) {
+        host_log("ime: keyboard asked for (session %d%s)", s->et_session, s->tries ? ", after a retry" : "");
+        s->tries = 0;
+    } else ui_retry(env, s);
+}
+
+/* UI thread: the EditText's text is now `text` (a CharSequence): what changed against the shadow,
+ * the text as the field got it, goes to the field as Backspaces and characters (none while
+ * `setting`). The text is mapped as the field takes it: plain_char (accents made plain; emoji,
+ * CJK and controls left out), then only the session's chars. A prefix diff: from the first
+ * character that differs, the rest is taken back and typed again, which is also right for an edit
+ * in the middle (autocorrect, the keyboard's cursor moved) as long as the field's cursor stays at
+ * the end of what it got. A line break inside the text (pasted lines) is a space; one at its end
+ * is Enter (a keyboard that types Enter as text). Returns the text's length (UTF-16), -1 if it
+ * could not be read. */
+static int ui_text(JNIEnv *env, ime_slot *s, jobject text) {
+    jmethodID ts = jm(env, "java/lang/Object", "toString", "()Ljava/lang/String;");
+    jstring str = ts ? (jstring)(*env)->CallObjectMethod(env, text, ts) : NULL;
+    const jchar *c = str && !jx(env) ? (*env)->GetStringChars(env, str, NULL) : NULL;
+    if (!c) { jx(env); if (str) (*env)->DeleteLocalRef(env, str); return -1; }
+    char m[IME_TEXT];
+    int n = (*env)->GetStringLength(env, str), mn = 0, nl = n > 0 && c[n - 1] == '\n';
+    for (int i = 0; i < n - nl; i++) {
+        int p = c[i] == '\n' ? ' ' : plain_char(c[i]);
+        if (p && s->et_chars[0] && !strchr(s->et_chars, p)) p = 0;
+        if (p && mn < IME_TEXT) m[mn++] = (char)p;
+    }
+    (*env)->ReleaseStringChars(env, str, c);
+    (*env)->DeleteLocalRef(env, str);
+    int same = 0;
+    while (same < mn && same < s->shadow_n && m[same] == s->shadow[same]) same++;
+    pthread_mutex_lock(&ime_mu);
+    if (!s->setting) {
+        for (int i = same; i < s->shadow_n; i++) ime_push(s, 8);
+        for (int i = same; i < mn; i++) ime_push(s, m[i]);
+        if (nl && !s->shadow_nl) ime_push(s, 10);
+    }
+    s->ui_len = n;
+    pthread_mutex_unlock(&ime_mu);
+    memcpy(s->shadow, m, (size_t)mn);
+    s->shadow_n = mn;
+    s->shadow_nl = nl;
+    return n;
+}
+
+/* UI thread: the EditText's text becomes seed (printable ASCII) with the cursor at its end, and
+ * that is no edit (`setting`): the shadow takes it as what the field holds. 1 = done. */
+static int ui_set(JNIEnv *env, ime_slot *s, const char *seed) {
+    jmethodID st = jm(env, "android/widget/TextView", "setText", "(Ljava/lang/CharSequence;)V");
+    jmethodID ss = st ? jm(env, "android/widget/EditText", "setSelection", "(I)V") : NULL;
+    jstring str = ss ? (*env)->NewStringUTF(env, seed) : NULL;
+    int ok = str != NULL;
+    s->shadow_n = s->shadow_nl = 0;      /* also if setText fails: a cleared shadow only makes Backspaces of what the field holds */
+    s->setting = 1;
+    if (ok) {
+        (*env)->CallVoidMethod(env, s->et, st, str);
+        ok = !jx(env);
+    }
+    if (ok) {                            /* the shadow from what the filters let in, also if no watcher was called */
+        jmethodID gt = jm(env, "android/widget/TextView", "getText", "()Ljava/lang/CharSequence;");
+        jobject text = gt ? (*env)->CallObjectMethod(env, s->et, gt) : NULL;
+        if (jx(env)) text = NULL;
+        jint n = text ? ui_text(env, s, text) : 0;
+        (*env)->CallVoidMethod(env, s->et, ss, n < 0 ? 0 : n);   /* the cursor at its end */
+        ok = !jx(env);
+        if (text) (*env)->DeleteLocalRef(env, text);
+    }
+    s->setting = 0;
+    if (str) (*env)->DeleteLocalRef(env, str);
+    return ok;
+}
+
+/* UI thread: the session ends: nothing typed (a password) stays in the EditText, the keyboard
+ * goes and the EditText leaves the window */
+static void ui_end(JNIEnv *env, ime_slot *s) {
+    if (!s->et_session) return;
+    s->et_session = 0;                   /* what removing it changes is no edit */
+    pthread_mutex_lock(&ime_mu);
+    s->ui_session = s->ui_len = s->ui_focused = 0;
+    pthread_mutex_unlock(&ime_mu);
+    ui_set(env, s, "");
+    jobject imm = ime_imm(env, s->act);
+    jmethodID wt = jm(env, "android/view/View", "getWindowToken", "()Landroid/os/IBinder;");
+    jobject token = wt ? (*env)->CallObjectMethod(env, s->et, wt) : NULL;
+    jmethodID hide = imm && token && !jx(env) ? jm(env, "android/view/inputmethod/InputMethodManager", "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z") : NULL;
+    if (hide) (*env)->CallBooleanMethod(env, imm, hide, token, 0);
+    jx(env);
+    jmethodID gp = jm(env, "android/view/View", "getParent", "()Landroid/view/ViewParent;");
+    jobject parent = gp ? (*env)->CallObjectMethod(env, s->et, gp) : NULL;
+    jmethodID rv = parent && !jx(env) ? jm(env, "android/view/ViewGroup", "removeView", "(Landroid/view/View;)V") : NULL;
+    if (rv) (*env)->CallVoidMethod(env, parent, rv, s->et);
+    jx(env);
+}
+
+/* UI thread: a session starts for a field of this kind: the EditText, with the keyboard options
+ * for that field (at most max characters, only chars when not "", secret: a password) and seed
+ * as its text, joins the window (or, still there from the field before, the keyboard restarts on
+ * it with them: no flicker). 1 = done. */
+static int ui_start(JNIEnv *env, ime_slot *s, int session, int kind, int max, int secret, const char *chars, const char *seed) {
+    if (!s->et) {
+        jclass ec = (*env)->FindClass(env, "android/widget/EditText");
+        jmethodID init = ec ? (*env)->GetMethodID(env, ec, "<init>", "(Landroid/content/Context;)V") : NULL;
+        jobject et = init ? (*env)->NewObject(env, ec, init, s->act) : NULL;
+        jmethodID tw = et ? jm(env, "android/widget/TextView", "addTextChangedListener", "(Landroid/text/TextWatcher;)V") : NULL;
+        jmethodID se = tw ? jm(env, "android/view/View", "setSaveEnabled", "(Z)V") : NULL;
+        jmethodID ft = se ? jm(env, "android/view/View", "setFocusableInTouchMode", "(Z)V") : NULL;
+        jmethodID af = ft ? jm(env, "android/view/View", "setImportantForAutofill", "(I)V") : NULL;
+        jmethodID cv = af ? jm(env, "android/widget/TextView", "setCursorVisible", "(Z)V") : NULL;
+        int ok = !jx(env) && cv != NULL;
+        if (ok) { (*env)->CallVoidMethod(env, et, tw, s->obj); ok = !jx(env); }
+        if (ok) { (*env)->CallVoidMethod(env, et, se, JNI_FALSE); ok = !jx(env); }   /* nothing of it is restored with the activity */
+        if (ok) { (*env)->CallVoidMethod(env, et, ft, JNI_TRUE); ok = !jx(env); }
+        if (ok) { (*env)->CallVoidMethod(env, et, af, (jint)8); ok = !jx(env); }     /* NO_EXCLUDE_DESCENDANTS: no autofill popup over the game */
+        /* a blinking cursor would make the window lay out its views twice a second, for nothing:
+           the views are never drawn */
+        if (ok) { (*env)->CallVoidMethod(env, et, cv, JNI_FALSE); ok = !jx(env); }
+        if (!ok) { host_log("ime: no EditText"); return 0; }
+        s->et = (*env)->NewGlobalRef(env, et);
+    }
+    int attached = s->et_session != 0;
+    s->et_session = session;
+    s->tries = 0;
+    snprintf(s->et_chars, sizeof s->et_chars, "%s", chars);
+    jmethodID it = jm(env, "android/widget/TextView", "setInputType", "(I)V");
+    jmethodID io = jm(env, "android/widget/TextView", "setImeOptions", "(I)V");
+    jmethodID sf = jm(env, "android/widget/TextView", "setFilters", "([Landroid/text/InputFilter;)V");
+    jmethodID ac = jm(env, "android/app/Activity", "addContentView", "(Landroid/view/View;Landroid/view/ViewGroup$LayoutParams;)V");
+    jmethodID lo = jm(env, "android/view/View", "layout", "(IIII)V");
+    jclass lc = (*env)->FindClass(env, "android/view/ViewGroup$LayoutParams");
+    jmethodID li = lc ? (*env)->GetMethodID(env, lc, "<init>", "(II)V") : NULL;
+    jclass fc = li ? (*env)->FindClass(env, "android/text/InputFilter$LengthFilter") : NULL;
+    jmethodID fi = fc ? (*env)->GetMethodID(env, fc, "<init>", "(I)V") : NULL;
+    jclass ic = fi ? (*env)->FindClass(env, "android/text/InputFilter") : NULL;
+    jobject lp = ic ? (*env)->NewObject(env, lc, li, 1, 1) : NULL;
+    jobject len = lp ? (*env)->NewObject(env, fc, fi, (jint)max) : NULL;
+    jobjectArray filters = len ? (*env)->NewObjectArray(env, chars[0] ? 2 : 1, ic, len) : NULL;
+    if (filters && chars[0]) {           /* only the field's characters (DigitsKeyListener is an InputFilter too) */
+        jclass dc = (*env)->FindClass(env, "android/text/method/DigitsKeyListener");
+        jmethodID gi = dc ? (*env)->GetStaticMethodID(env, dc, "getInstance", "(Ljava/lang/String;)Landroid/text/method/DigitsKeyListener;") : NULL;
+        jstring acc = gi ? (*env)->NewStringUTF(env, chars) : NULL;
+        jobject dk = acc ? (*env)->CallStaticObjectMethod(env, dc, gi, acc) : NULL;
+        if (jx(env)) dk = NULL;
+        if (dk) (*env)->SetObjectArrayElement(env, filters, 1, dk);
+        else filters = (*env)->NewObjectArray(env, 1, ic, len);   /* ui_text drops the rest itself */
+    }
+    int ok = !jx(env) && it && io && sf && ac && lo && filters;
+    if (ok) { (*env)->CallVoidMethod(env, s->et, sf, filters); ok = !jx(env); }
+    /* TYPE_CLASS_TEXT, single line; a password: VISIBLE_PASSWORD (no suggestions, nothing
+       learnt; visible, as the game shows what is typed) */
+    if (ok) { (*env)->CallVoidMethod(env, s->et, it, (jint)(secret ? 0x91 : 0x01)); ok = !jx(env); }
+    /* SEND (the message) or GO, which TextView turns into the Enter key; NO_FULLSCREEN and
+       NO_EXTRACT_UI: the game stays in sight above the keyboard in landscape; a password:
+       NO_PERSONALIZED_LEARNING */
+    if (ok) {
+        (*env)->CallVoidMethod(env, s->et, io, (jint)((kind == 2 ? 4 : 2) | 0x2000000 | 0x10000000 | (secret ? 0x1000000 : 0)));
+        ok = !jx(env);
+    }
+    if (ok) ok = ui_set(env, s, seed);
+    if (!ok) {
+        host_log("ime: cannot set up the EditText");
+        ui_end(env, s);                  /* an EditText from the field before leaves the window too */
+        return 0;
+    }
+    if (attached) {
+        jobject imm = ime_imm(env, s->act);
+        jmethodID ri = imm ? jm(env, "android/view/inputmethod/InputMethodManager", "restartInput", "(Landroid/view/View;)V") : NULL;
+        if (ri) (*env)->CallVoidMethod(env, imm, ri, s->et);
+        jx(env);
+    } else {
+        (*env)->CallVoidMethod(env, s->act, ac, s->et, lp);
+        if (!jx(env)) (*env)->CallVoidMethod(env, s->et, lo, 0, 0, 1, 1);   /* a size now: no focus for a view without one */
+        else ok = 0;
+        if (jx(env)) ok = 0;
+        if (!ok) {
+            host_log("ime: the EditText did not join the window");
+            ui_end(env, s);
+            return 0;
+        }
+    }
+    pthread_mutex_lock(&ime_mu);
+    s->ui_session = session;             /* on_input passes typing keys to it from now on (ime_types) */
+    pthread_mutex_unlock(&ime_mu);
+    return 1;
+}
+
+/* UI thread: the EditText starts again from seed without an edit (a key reached the field
+ * directly: moved its cursor, sent it, changed the game's own field): later edits start from the
+ * field as it is then */
+static void ui_seed(JNIEnv *env, ime_slot *s, const char *seed) {
+    ui_set(env, s, seed);
+    jobject imm = ime_imm(env, s->act);
+    jmethodID ri = imm ? jm(env, "android/view/inputmethod/InputMethodManager", "restartInput", "(Landroid/view/View;)V") : NULL;
+    if (ri) (*env)->CallVoidMethod(env, imm, ri, s->et);   /* the keyboard drops the word it was composing */
+    jx(env);
+}
+
+/* Ime.run(), UI thread: does what the game thread asked for */
+static void JNICALL ime_run(JNIEnv *env, jobject self) {
+    ime_slot *s = ime_find(env, self);
+    if (!s) return;
+    char chars[sizeof s->chars], seed[sizeof s->seed];
+    pthread_mutex_lock(&ime_mu);
+    int want = s->want, kind = s->kind, max = s->max_len, secret = s->secret, show = s->show, reset = s->reset;
+    memcpy(chars, s->chars, sizeof chars);
+    memcpy(seed, s->seed, sizeof seed);
+    s->show = s->reset = s->posted = 0;
+    pthread_mutex_unlock(&ime_mu);
+    if ((*env)->PushLocalFrame(env, 64) < 0) { jx(env); return; }
+    if (want != s->et_session) {
+        if (want) show = ui_start(env, s, want, kind, max, secret, chars, seed);
+        else ui_end(env, s);
+    } else if (want && reset) ui_seed(env, s, seed);
+    if (want && show && s->et_session) ui_show(env, s);
+    jx(env);
+    (*env)->PopLocalFrame(env, NULL);
+}
+
+/* Ime.afterTextChanged(Editable), UI thread: the EditText's text changed (the keyboard, a key it
+ * typed, paste): see ui_text */
+static void JNICALL ime_after(JNIEnv *env, jobject self, jobject text) {
+    ime_slot *s = ime_find(env, self);
+    if (!s || !s->et_session || !text) return;
+    if ((*env)->PushLocalFrame(env, 8) < 0) { jx(env); return; }
+    ui_text(env, s, text);
+    jx(env);
+    (*env)->PopLocalFrame(env, NULL);
+}
+
+static void JNICALL ime_nothing(JNIEnv *env, jobject self, jobject text, jint a, jint b, jint c) {
+    (void)env; (void)self; (void)text; (void)a; (void)b; (void)c;
+}
+
+/* android_main's thread, engine lock held: a's Ime object, from the APK's class loader (this
+ * thread's FindClass sees only the system's classes) */
+static void ime_init(activity *a) {
+    static int registered, slots;
+    JNIEnv *env = a->env;
+    if (!env || slots == IME_SLOTS) return;
+    if ((*env)->PushLocalFrame(env, 16) < 0) { jx(env); return; }
+    jobject act = a->app->activity->clazz;
+    jmethodID gl = jm(env, "android/content/Context", "getClassLoader", "()Ljava/lang/ClassLoader;");
+    jobject loader = gl ? (*env)->CallObjectMethod(env, act, gl) : NULL;
+    jmethodID lc = loader && !jx(env) ? jm(env, "java/lang/ClassLoader", "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;") : NULL;
+    jstring name = lc ? (*env)->NewStringUTF(env, IME_CLASS) : NULL;
+    jclass cls = name ? (jclass)(*env)->CallObjectMethod(env, loader, lc, name) : NULL;
+    if (jx(env)) cls = NULL;
+    if (cls && !registered) {
+        static const JNINativeMethod m[] = {
+            {"run", "()V", (void *)ime_run},
+            {"beforeTextChanged", "(Ljava/lang/CharSequence;III)V", (void *)ime_nothing},
+            {"onTextChanged", "(Ljava/lang/CharSequence;III)V", (void *)ime_nothing},
+            {"afterTextChanged", "(Landroid/text/Editable;)V", (void *)ime_after},
+        };
+        registered = (*env)->RegisterNatives(env, cls, m, 4) == JNI_OK;
+        jx(env);
+    }
+    jobject obj = cls && registered ? (*env)->AllocObject(env, cls) : NULL;
+    if (jx(env)) obj = NULL;
+    if (obj) {
+        ime_slot *s = &ime_slots[slots++];
+        s->obj = (*env)->NewGlobalRef(env, obj);
+        s->act = (*env)->NewGlobalRef(env, act);
+        pthread_mutex_lock(&ime_mu);
+        s->used = 1;
+        pthread_mutex_unlock(&ime_mu);
+        a->ims = s;
+    } else host_log("ime: no %s: the soft keyboard sends keys only", IME_CLASS);
+    (*env)->PopLocalFrame(env, NULL);
+}
+
+/* game thread (env its own), engine lock held: run() goes to the UI thread, unless one is on
+ * its way (it reads what is asked when it runs) */
+static void ime_post(JNIEnv *env, ime_slot *s) {
+    pthread_mutex_lock(&ime_mu);
+    int post = !s->posted;
+    s->posted = 1;
+    pthread_mutex_unlock(&ime_mu);
+    if (!post) return;
+    int ok = 0;
+    if ((*env)->PushLocalFrame(env, 4) == 0) {
+        jmethodID ru = jm(env, "android/app/Activity", "runOnUiThread", "(Ljava/lang/Runnable;)V");
+        if (ru) (*env)->CallVoidMethod(env, s->act, ru, s->obj);
+        ok = ru && !jx(env);
+        (*env)->PopLocalFrame(env, NULL);
+    }
+    if (!ok) {
+        jx(env);
+        host_log("ime: cannot reach the UI thread");
+        pthread_mutex_lock(&ime_mu);
+        s->posted = 0;
+        pthread_mutex_unlock(&ime_mu);
+    }
+}
+
+/* game thread: the text of the game's own field when it is open, "" otherwise (an engine field's
+ * text cannot be read: its EditText starts empty) */
+static const char *ime_field_text(void) {
+    const rg_field *f = rg_field_now();
+    const char *t = f && f->text ? f->text() : NULL;
+    return t ? t : "";
+}
+
+/* game thread: a new session for a field of this kind (0: none, the EditText goes); the game's own
+ * field (3) tells how many characters it takes, which, whether it is a password, and its text */
+static void ime_session(JNIEnv *env, ime_slot *s, int kind) {
+    static int sessions;
+    const rg_field *f = kind == 3 ? rg_field_now() : NULL;
+    const char *seed = ime_field_text();
+    pthread_mutex_lock(&ime_mu);
+    s->want = kind ? ++sessions : 0;
+    s->kind = kind;
+    s->max_len = f && f->max > 0 && f->max < IME_TEXT ? f->max : IME_TEXT;
+    s->secret = f && f->secret;
+    snprintf(s->chars, sizeof s->chars, "%s", f && f->chars ? f->chars : "");
+    snprintf(s->seed, sizeof s->seed, "%s", f ? seed : "");
+    s->show = kind != 0;
+    s->reset = 0;
+    pthread_mutex_unlock(&ime_mu);
+    ime_post(env, s);
+}
+
+/* game thread: the keyboard again (show) and/or the EditText started again (reset) because a key
+ * reached the field directly: an engine field's EditText empty (only if it holds text), the game's
+ * own field's from its text as that key left it (so call this after the key) */
+static void ime_ask(activity *a, int show, int reset) {
+    ime_slot *s = a->ims;
+    if (!s) return;
+    const char *t = ime_field_text();
+    pthread_mutex_lock(&ime_mu);
+    int on = s->want != 0;
+    reset = reset && on && (s->kind == 3 || s->ui_len > 0);
+    if (reset) snprintf(s->seed, sizeof s->seed, "%s", s->kind == 3 ? t : "");
+    s->show |= show && on;
+    s->reset |= reset;
+    pthread_mutex_unlock(&ime_mu);
+    if (on && (show || reset)) ime_post(a->env, s);
+}
+
+/* ime_mu held: the EditText of the field that has the focus has the window's focus, so the
+ * keyboard app sees every key before on_input does */
+static int ime_on(const ime_slot *s) {
+    return s->want && s->ui_session == s->want && s->ui_focused;
+}
+
+/* game thread: the same, the lock taken here */
+static int ime_keys(activity *a) {
+    ime_slot *s = a->ims;
+    if (!s) return 0;
+    pthread_mutex_lock(&ime_mu);
+    int on = ime_on(s);
+    pthread_mutex_unlock(&ime_mu);
+    return on;
+}
+
+/* game thread: whether the EditText types key event ev (on_input passes it on to it): what
+ * types a character, a dead key, a keyboard's modifiers (Ctrl+V pastes, Ctrl+A selects: Ctrl is
+ * not the game's Action/OK here, which would answer a password prompt before the V) and Del while
+ * it holds text. Del with nothing there (the field's text from before), Forward Del, Enter, the
+ * arrows, Back and the gamepad (its A is still OK) go to the field as keys. */
+static int ime_types(activity *a, int code, const AInputEvent *ev) {
+    ime_slot *s = a->ims;
+    if (!s) return 0;
+    pthread_mutex_lock(&ime_mu);
+    int on = ime_on(s), len = s->ui_len;
+    pthread_mutex_unlock(&ime_mu);
+    if (!on) return 0;
+    if (code == AKEYCODE_DEL) return len > 0;
+    if (code == AKEYCODE_FORWARD_DEL || code == AKEYCODE_NUMPAD_ENTER) return 0;
+    if ((code >= AKEYCODE_A && code <= AKEYCODE_Z) || (code >= AKEYCODE_0 && code <= AKEYCODE_9) || code == AKEYCODE_SPACE) return 1;
+    if (code == AKEYCODE_CTRL_LEFT || code == AKEYCODE_CTRL_RIGHT || code == AKEYCODE_META_LEFT ||
+        code == AKEYCODE_META_RIGHT || code == AKEYCODE_ALT_LEFT || code == AKEYCODE_ALT_RIGHT) return 1;
+    if (map_key(code)) return 0;         /* the d-pad, Enter, Back, the gamepad */
+    return key_get(a->env, ev) != 0;     /* punctuation, the numpad, AltGr, a dead key */
+}
+
+/* The soft keyboard follows the text fields (the engine's, the game's own): asked for when one
+ * gets the focus, sent away when none has it; with the Ime class a field of another kind, or the
+ * game's own field opened again (rg_field_serial), gets a new session (its own keyboard options,
+ * the EditText started from the field's text). While it is up the image moves up, so the field
+ * stays in sight above it: by the rows it covers, at most until the message dialog's top reaches
+ * the screen's (the game's own fields are drawn below that line); the touch controls are off. A
+ * field that keeps the focus after the player closed the keyboard (Back) gets it again with a tap
+ * on the game. The keyboard's text goes to the field here, a few edits a step (ime_drain). Engine
+ * lock held, after an engine step. */
 static void ime_follow(activity *a) {
-    int tf = rg_text_field() != 0;
-    if (tf != a->ime || (tf && ime_tap)) {
+    int kind = rg_text_field(), tf = kind != 0;
+    unsigned serial = kind == 3 ? rg_field_serial() : 0;
+    if (a->ims) {
+        if (kind != a->ime_kind || serial != a->ime_serial) {
+            ime_session(a->env, a->ims, kind);
+            host_log("ime: %s (field kind %d)", kind ? "text input" : "no text input", kind);
+        } else if (tf && (ime_tap || !a->ime)) ime_ask(a, 1, 0);   /* a tap, or the focus back */
+        a->ime_kind = kind;
+        a->ime_serial = serial;
+        a->ime = tf;
+    } else if (tf != a->ime || (tf && ime_tap)) {
         int ok = ime_request(a, tf);
         host_log("ime: %s the soft keyboard (%s)", tf ? "show" : "hide", ok ? "accepted" : "not accepted");
         a->ime = tf;
     }
     ime_tap = 0;
+    ime_drain(a, 32);
     static uint64_t polled;
     uint64_t now = mono_ms();
-    if ((!tf && !lift) || now - polled < 100) return;
+    if ((!tf && !kb) || now - polled < 100) return;
     polled = now;
     int h = 0, c = ime_cover(a, &h);
     /* over 15 % of the window: the keyboard (the navigation bar alone covers less) */
-    int l = c > 0 && c * 100 > h * 15 ? (int)((int64_t)c * BH / h) : 0;
-    if (l > LIFT_MAX) l = LIFT_MAX;
-    if (l == lift) return;
-    if (!lift) {                              /* it came up: what the touch controls hold is let go */
+    int k = c > 0 && c * 100 > h * 15 ? (int)((int64_t)c * BH / h) : 0;
+    int l = k > LIFT_MAX ? LIFT_MAX : k;
+    if (l == lift && k == kb) return;
+    if (k && !kb) {                           /* it came up: what the touch controls hold is let go */
         for (int i = 0; i < NB; i++) if (buttons[i].down) press(i, 0);
         for (int i = 0; i < 16; i++) pointer_button[i] = -1;
     }
-    if (!l || !lift) host_log("ime: keyboard %s (%d of %d rows)", l ? "up" : "down", c, h);
+    if (!k != !kb) host_log("ime: keyboard %s (%d of %d rows)", k ? "up" : "down", c, h);
+    kb = k;
     lift = l;
     dirty = 1;
 }
@@ -869,7 +1393,8 @@ static int text_key(int32_t code) {
 }
 
 #define NHELD 512
-static int held[NHELD];                  /* per Android key code: the AWT key its press holds (-1: a tap already released) */
+static int held[NHELD];                  /* per Android key code: the AWT key its press holds (-1: a tap already
+                                         * released, -2: the EditText typed it, -3: a tap whose repeats tap again) */
 
 /* The engine holds a key press back for one step when no character came with it (0x10001be0
  * waits for its keyTyped), but not the release: a release sent in the same step reaches the
@@ -909,6 +1434,59 @@ static void late_keys(void) {
     nlate = n;
 }
 
+/* Enter in a text field (typing: rg_text_field()); the message dialog takes Enter only on Send,
+ * so Up goes there, and Enter follows after the next engine step (send_pending) */
+static void enter_key(int typing) {
+    if (typing == 2) {
+        key_down(K_UP);
+        key_up(K_UP);
+        send_pending = 1;
+    } else {
+        key_down(K_ENTER);
+        key_up(K_ENTER);
+    }
+}
+
+/* Engine lock held: up to max (0: all) of the EditText's edits go to the field that has the focus,
+ * in their order. A character is a tap of a key with it (rg_key_text), a Backspace the AWT
+ * Backspace with its keyTyped '\b' as AWT sent it: a press with a character is not held back a
+ * step (0x10001be0), so it keeps its place among the characters and its release can follow at
+ * once. Edits of an earlier session, or with no field to take them, are dropped. */
+static void ime_drain(activity *a, int max) {
+    ime_slot *s = a->ims;
+    if (!s) return;
+    int typing = booted ? rg_text_field() : 0;
+    for (int n = 0; !max || n < max; n++) {
+        pthread_mutex_lock(&ime_mu);
+        int have = s->op_r != s->op_w, op = 0, ok = 0, lost = s->lost;
+        if (have) {
+            ok = s->want && s->ops[s->op_r % IME_OPS].session == s->want;
+            op = s->ops[s->op_r % IME_OPS].op;
+            s->op_r++;
+        }
+        s->lost = 0;
+        pthread_mutex_unlock(&ime_mu);
+        if (lost) host_log("ime: %d edits lost", lost);
+        if (!have) return;
+        if (!ok || !typing) continue;
+        if (op == 8) {
+            rg_key(1, 8);
+            rg_key_char(8);
+            rg_key(0, 8);
+        } else if (op == 10) {
+            /* sent or answered: what was typed after the Enter (the rest of a pasted text) would
+               go to whatever has the focus next, so it goes nowhere, and the EditText starts
+               again from the field */
+            enter_key(typing);
+            pthread_mutex_lock(&ime_mu);
+            s->op_r = s->op_w;
+            pthread_mutex_unlock(&ime_mu);
+            ime_ask(a, 0, 1);
+            return;
+        } else rg_key_text(op);
+    }
+}
+
 /* engine lock held (see android_main) */
 static int32_t on_input(struct android_app *app, AInputEvent *ev) {
     activity *a = (activity *)app->userData;
@@ -920,19 +1498,31 @@ static int32_t on_input(struct android_app *app, AInputEvent *ev) {
         if (action == AKEY_EVENT_ACTION_UP) {     /* releases what its press pressed, whatever has the focus now */
             int k = held[code];
             held[code] = 0;
+            if (k == -2) return 0;               /* the EditText typed it: its release is the EditText's too */
             if (k > 0) key_up(k);
             return k || map_key(code);
         }
         if (action != AKEY_EVENT_ACTION_DOWN) return map_key(code) != 0;
-        if (AKeyEvent_getRepeatCount(ev) > 0) return held[code] || map_key(code);
+        if (AKeyEvent_getRepeatCount(ev) > 0 && held[code] != -3) return held[code] == -2 ? 0 : held[code] || map_key(code);
         int typing = booted ? rg_text_field() : 0;
         int soft = AInputEvent_getDeviceId(ev) == -1 || (AKeyEvent_getFlags(ev) & AKEY_EVENT_FLAG_SOFT_KEYBOARD);
+        if (typing) {
+            ime_drain(a, 0);             /* what the EditText has typed comes first (Send after the words) */
+            if (code == AKEYCODE_TAB) {  /* it would move the focus off the EditText: the keyboard would type into nothing */
+                held[code] = -1;
+                return 1;
+            }
+            if (ime_types(a, code, ev)) {
+                held[code] = -2;         /* the EditText types it: dead keys, Ctrl+V, the layout's characters */
+                if (!soft) { controls_visible = 0; last_pad_input = mono_ms(); }
+                return 0;
+            }
+        }
         int k = typing ? text_key(code) : 0, ch = 0;
         if (typing && (code == AKEYCODE_ENTER || code == AKEYCODE_NUMPAD_ENTER)) {
             if (typing == 2) {           /* the message dialog takes Enter only on Send: Up goes there */
-                key_down(K_UP);
-                key_up(K_UP);
-                send_pending = 1;        /* and Enter follows after the next engine step */
+                enter_key(typing);
+                ime_ask(a, 0, 1);        /* the message is sent: the EditText starts empty again */
                 held[code] = -1;
                 return 1;
             }
@@ -941,6 +1531,7 @@ static int32_t on_input(struct android_app *app, AInputEvent *ev) {
             ch = plain_char(key_char(a->env, ev));
             if (!ch) return 0;           /* types nothing the engine can show: the system's */
             rg_key_text(ch);
+            ime_ask(a, 0, 1);            /* typed past the EditText: it starts again from the field */
             held[code] = -1;
             return 1;
         } else if (k && k != 8 && k != 127) {
@@ -952,7 +1543,23 @@ static int32_t on_input(struct android_app *app, AInputEvent *ev) {
             key_down(k);
             if (ch) rg_key_char(ch);     /* right after its press: the engine joins the two by their time */
             held[code] = k;
+            /* With the EditText focused the keyboard app gets each key first and hands its release
+               back through its InputConnection, which a restart (ime_ask below) ends; it may also
+               keep a release (Gboard keeps Del's while the EditText is empty). A release that does
+               not come leaves the key held, and the engine's editor repeats a held Backspace or
+               arrow until the text is gone. So such a key is a tap (its release follows its press,
+               key_up). The system's repeats of a held Backspace, Delete or arrow tap again; not of
+               Enter or Back, whose first press closes the field: the next would reach what comes
+               after it. */
+            if (typing && ime_keys(a)) {
+                key_up(k);
+                held[code] = k == 8 || k == 127 || (k >= K_LEFT && k <= K_DOWN) ? -3 : -1;
+            }
         }
+        /* a key that reached the field itself (moved its cursor, edited at it, answered a password
+           prompt that may open again): the EditText no longer stands for the field's text before
+           the cursor, so it starts again (from the game's own field's text as the key left it) */
+        if (typing) ime_ask(a, 0, 1);
         /* a soft keyboard's keys are typing, not a gamepad: the touch controls stay */
         if (code != AKEYCODE_BACK && !(typing && soft)) { controls_visible = 0; last_pad_input = mono_ms(); }
         return 1;
@@ -971,7 +1578,7 @@ static int32_t on_input(struct android_app *app, AInputEvent *ev) {
             return 1;
         }
         if (!window) return 0;
-        if (lift) return 1;                     /* the soft keyboard is up: no touch controls (let go when it came up) */
+        if (kb) return 1;                       /* the soft keyboard is up: no touch controls (let go when it came up) */
         controls_visible = 1;
         int action = AMotionEvent_getAction(ev);
         int masked = action & AMOTION_EVENT_ACTION_MASK;
@@ -1045,6 +1652,9 @@ static void adopt(activity *a) {
     if (owner == a) return;
     if (owner) {
         host_log("engine: moves from activity %p to %p", (void *)owner->app->activity, (void *)a->app->activity);
+        if (owner->ims && owner->ime_kind && a->env) ime_session(a->env, owner->ims, 0);   /* its EditText goes */
+        owner->ime_kind = owner->ime = 0;
+        owner->ime_serial = 0;
         let_go();
     }
     owner = a;
@@ -1105,6 +1715,7 @@ static void on_cmd(struct android_app *app, int32_t cmd) {
 }
 
 static char cfg_server[200] = "auto", cfg_nick[32];
+static char cfg_pw[16];                /* the hosted games' password ("" none), as rg_host_password keeps it */
 static int cfg_players = 2;
 static int cfg_net_debug;              /* net_debug=1: RT_NET_DEBUG (an app has no environment to set it in) */
 
@@ -1113,7 +1724,7 @@ static void save_config(void) {
     snprintf(path, sizeof path, "%s/../revived.ini", data_dir);
     FILE *f = fopen(path, "w");
     if (f) {
-        fprintf(f, "server=%s\nnickname=%s\nhost_players=%d\n%s", cfg_server, cfg_nick, cfg_players,
+        fprintf(f, "server=%s\nnickname=%s\nhost_players=%d\nhost_password=%s\n%s", cfg_server, cfg_nick, cfg_players, cfg_pw,
                 cfg_net_debug ? "net_debug=1\n" : "");
         fclose(f);
     }
@@ -1121,6 +1732,7 @@ static void save_config(void) {
 
 static void read_config(void) {
     /* files/../revived.ini: server=auto|online|lan|ws://host:port/ws, nickname=Name, host_players=2..4,
+     * host_password=LETTERS (the hosted games' password, empty none: the app's own storage),
      * net_debug=1 (network traces in the log) */
     char path[600], line[256], *server = cfg_server, *nick = cfg_nick;
     snprintf(path, sizeof path, "%s/../revived.ini", data_dir);
@@ -1130,6 +1742,7 @@ static void read_config(void) {
         if (!strncmp(line, "server=", 7)) snprintf(server, sizeof cfg_server, "%s", line + 7);
         if (!strncmp(line, "nickname=", 9)) snprintf(nick, sizeof cfg_nick, "%s", line + 9);
         if (!strncmp(line, "host_players=", 13)) cfg_players = atoi(line + 13);
+        if (!strncmp(line, "host_password=", 14)) snprintf(cfg_pw, sizeof cfg_pw, "%s", line + 14);
         if (!strcmp(line, "net_debug=1")) { cfg_net_debug = 1; setenv("RT_NET_DEBUG", "1", 1); }
     }
     if (f) fclose(f);
@@ -1140,6 +1753,8 @@ static void read_config(void) {
     }
     rg_net_configure(server, nick);
     rg_host_configure(cfg_players, -2);
+    rg_host_set_password(cfg_pw);
+    snprintf(cfg_pw, sizeof cfg_pw, "%s", rg_host_password());   /* as the game keeps it */
     host_log("online: %s as %s", server, nick);
 }
 
@@ -1172,6 +1787,7 @@ void android_main(struct android_app *app) {
     JavaVM *vm = app->activity->vm;
     if ((*vm)->AttachCurrentThread(vm, &self.env, NULL) != JNI_OK) self.env = NULL;
     engine_lock();
+    ime_init(&self);
     self.next = acts;
     acts = &self;
     if (!owner) {                        /* the process's first activity */
@@ -1224,6 +1840,10 @@ void android_main(struct android_app *app) {
                 key_up(K_ENTER);
             }
             if (rg_host_players() != cfg_players) { cfg_players = rg_host_players(); save_config(); }
+            if (strcmp(rg_host_password(), cfg_pw)) {   /* the picker's PASSWORD row */
+                snprintf(cfg_pw, sizeof cfg_pw, "%s", rg_host_password());
+                save_config();
+            }
             uint64_t t1 = mono_ms();
 #ifdef RG_DIAG
             dg.ticks++;
