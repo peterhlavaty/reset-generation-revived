@@ -42,7 +42,7 @@
 //! match and its ways back (the relay disconnects its players). Players matched into a hosted room
 //! whose host is gone (it left during the lock) are disconnected instead: no one would start it.
 
-use crate::relay::{ClientId, Net, MAX_NAME};
+use crate::relay::{ClientId, Guesses, Net, MAX_NAME};
 use crate::wire::*;
 use std::collections::{HashMap, HashSet};
 use serde_json::{json, Value};
@@ -114,6 +114,23 @@ pub struct Offer<'a> {
     pub owner: Option<ClientId>,
     /// Starts when the host says so (`start`), not as soon as the seats are taken.
     pub approve: bool,
+    /// Its password (crate::relay::password), if it has one.
+    pub pw: Option<String>,
+}
+
+/// A game with a password, from its `serve` until its match is over: its list id finds it while
+/// it waits and, once it runs, its dropped players' way back.
+struct Lock {
+    pw: String,
+    list_id: u32,
+    host: String,
+    hero: Option<&'static str>,
+    players: usize,
+    /// The connections the casino sent into its room: only they get in (crate::relay `enter`).
+    admitted: HashSet<ClientId>,
+    /// Wrong passwords for this game (from anyone; crate::relay `pick`): a game offered again
+    /// starts afresh, under a new list id.
+    guesses: Guesses,
 }
 
 struct Match {
@@ -154,6 +171,8 @@ pub struct Casino {
     dropped: HashMap<String, HashMap<String, u64>>,
     /// Players sent into a hosted room (MATCHED_UP) who have not entered it yet: client -> room key.
     arriving: HashMap<ClientId, String>,
+    /// Games with a password: room key -> its lock.
+    locks: HashMap<String, Lock>,
     /// Lower-case name -> the hosted games (room keys) they left with Back, and when they last did.
     declined: HashMap<String, (Vec<String>, u64)>,
     /// Lower-case host name -> the players that host sent away.
@@ -350,6 +369,37 @@ impl Casino {
         self.running.contains_key(key)
     }
 
+    /// Does this room's game have a password?
+    pub fn is_locked(&self, key: &str) -> bool {
+        self.locks.contains_key(key)
+    }
+
+    /// The game with a password this player may ask for by this list id (its room key): a waiting
+    /// game, or the player's own way back into a running match. Any other id (a running match's
+    /// that is not their way back) is answered like a game that is gone: no guess is heard for it.
+    pub fn locked_game(&self, net: &Net, c: ClientId, id: u32) -> Option<String> {
+        if let Some(h) = self.hosted.iter().find(|h| h.list_id == id) {
+            return self.locks.contains_key(&h.key).then(|| h.key.clone());
+        }
+        self.ways_back(net, c).into_iter().find(|(_, l)| l.list_id == id).map(|(k, _)| k.clone())
+    }
+
+    /// This game's password (upper case).
+    pub fn password(&self, key: &str) -> Option<&str> {
+        self.locks.get(key).map(|l| l.pw.as_str())
+    }
+
+    /// This game's wrong passwords (see `Lock::guesses`).
+    pub fn guesses(&mut self, key: &str) -> Option<&mut Guesses> {
+        self.locks.get_mut(key).map(|l| &mut l.guesses)
+    }
+
+    /// May this connection enter this room? A game with a password admits the players the casino
+    /// sent there, no one else.
+    pub fn may_enter(&self, c: ClientId, key: &str) -> bool {
+        self.locks.get(key).is_none_or(|l| l.admitted.contains(&c))
+    }
+
     /// The host's game came back on a new link (`serve` with its key): that link owns the game
     /// now and hears its seats again.
     pub fn host_back(&mut self, net: &mut Net, key: &str, owner: ClientId) {
@@ -363,9 +413,22 @@ impl Casino {
 
     /// A running match the relay did not know (it restarted, or its host came back after its
     /// players were sent away): the players whose seats its host holds go back in with Quick Match.
-    pub fn adopt(&mut self, net: &mut Net, key: &str, room: &str, held: &[&str]) {
+    pub fn adopt(&mut self, net: &mut Net, key: &str, room: &str, held: &[&str], pw: Option<String>) {
         net.log(&format!("casino: {room} is a running match (held: {})", held.join(", ")));
         self.running.insert(key.to_string(), room.to_string());
+        if let Some(pw) = pw {
+            self.next_list_id += 1;
+            let lock = Lock {
+                pw,
+                list_id: HOST_ID_BASE + self.next_list_id,
+                host: host_from_room(room),
+                hero: None,
+                players: held.len().max(1),
+                admitted: HashSet::new(),
+                guesses: Guesses::default(),
+            };
+            self.locks.insert(key.to_string(), lock);
+        }
         let d = self.dropped.entry(key.to_string()).or_default();
         for n in held {
             d.insert(n.to_lowercase(), net.now);
@@ -377,6 +440,9 @@ impl Casino {
     /// Players who may go back into this match and wait in Quick Match (they came back while its
     /// host was away; their game asks only once): into the match now.
     fn send_back(&mut self, net: &mut Net, key: &str) {
+        if self.locks.contains_key(key) {
+            return; // with its password: the way back is in their list (`choose`)
+        }
         let Some(names) = self.dropped.get(key) else { return };
         let back: Vec<Waiting> = self
             .queue
@@ -389,9 +455,9 @@ impl Casino {
             return;
         }
         for q in back {
-            self.withdraw(q.client);
             let name = net.name(q.client).to_string();
             if let Some(room) = self.rejoin_room(net, &name) {
+                self.withdraw(q.client); // only now: without a way back they keep waiting
                 net.log(&format!("casino: {name} rejoins {room}"));
                 self.start_match(net, vec![q], room, true);
             }
@@ -421,22 +487,32 @@ impl Casino {
         let nick: String = nick.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
         let host = self.label_for(&nick);
         let listed = if host == nick { String::new() } else { format!(", listed as {host}") };
+        let hero = o.hero.and_then(|h| usize::try_from(h).ok()).and_then(|h| HEROES.get(h).copied());
+        let list_id = HOST_ID_BASE + self.next_list_id;
+        let locked = if let Some(pw) = o.pw {
+            let lock = Lock { pw, list_id, host: host.clone(), hero, players: o.players, admitted: HashSet::new(), guesses: Guesses::default() };
+            self.locks.insert(key.clone(), lock);
+            ", with a password"
+        } else {
+            self.locks.remove(&key);
+            ""
+        };
         self.hosted.push(Hosted {
             room: o.room.to_string(),
             key,
             players: o.players,
             host,
-            hero: o.hero.and_then(|h| usize::try_from(h).ok()).and_then(|h| HEROES.get(h).copied()),
+            hero,
             nick,
             addr: o.addr,
-            list_id: HOST_ID_BASE + self.next_list_id,
+            list_id,
             seated: Vec::new(),
             owner: o.owner,
             approve: o.approve,
             told: None,
         });
         let when = if o.approve { "when the host says so" } else { "when full" };
-        net.log(&format!("casino: hosted game {} for {} player(s), starts {when}{listed}", o.room, o.players));
+        net.log(&format!("casino: hosted game {} for {} player(s), starts {when}{listed}{locked}", o.room, o.players));
         self.matchmake(net);
     }
 
@@ -458,18 +534,24 @@ impl Casino {
 
     /// A choosing player picks a waiting game (by its list id). Only games that choose may: they
     /// were offered the games (and others could make every chooser's list change at will).
-    pub fn choose(&mut self, net: &mut Net, c: ClientId, id: u32) {
+    /// `unlocked`: the player gave the game's password (crate::relay checked it); a game with a
+    /// password takes no one else. With it, a dropped player also picks their way back into a
+    /// running match that has one.
+    pub fn choose(&mut self, net: &mut Net, c: ClientId, id: u32, unlocked: bool) {
         if !net.picks(c) {
             return;
         }
         let Some(j) = self.hosted.iter().position(|h| h.list_id == id) else {
+            if unlocked && self.go_back(net, c, id) {
+                return;
+            }
             return self.resend_games(net, c); // gone meanwhile
         };
         let h = &self.hosted[j];
         if h.seated.iter().any(|q| q.client == c) {
             return;
         }
-        if h.seated.len() >= h.players || self.was_kicked(net, c, h) {
+        if h.seated.len() >= h.players || self.was_kicked(net, c, h) || (!unlocked && self.locks.contains_key(&h.key)) {
             return self.resend_games(net, c);
         }
         let q = if let Some(i) = self.queue.iter().position(|q| q.client == c) {
@@ -488,6 +570,46 @@ impl Casino {
     fn resend_games(&mut self, net: &mut Net, c: ClientId) {
         self.games_shown.remove(&c);
         self.refresh(net);
+    }
+
+    /// The running matches with a password this player dropped out of and may go back into
+    /// (their list's way back entries): (room key, its lock), the newest game first.
+    fn ways_back(&self, net: &Net, c: ClientId) -> Vec<(&String, &Lock)> {
+        let name = net.name(c).to_lowercase();
+        let mut ways: Vec<(&String, &Lock)> = self
+            .locks
+            .iter()
+            .filter(|(key, _)| {
+                let Some(room) = self.running.get(*key) else { return false };
+                let Some(&t) = self.dropped.get(*key).and_then(|d| d.get(&name)) else { return false };
+                net.is_served(room) && !self.rejoin_ms.is_some_and(|ms| net.now.saturating_sub(t) > ms)
+            })
+            .collect();
+        ways.sort_by_key(|(_, l)| std::cmp::Reverse(l.list_id));
+        ways
+    }
+
+    /// A dropped player of a running match with a password picks their way back, with it
+    /// (crate::relay checked it): into the match, as Quick Match sends the others (`rejoin_room`).
+    fn go_back(&mut self, net: &mut Net, c: ClientId, id: u32) -> bool {
+        let ways = self.ways_back(net, c);
+        let Some(key) = ways.iter().find(|(_, l)| l.list_id == id).map(|(k, _)| (*k).clone()) else {
+            return false;
+        };
+        let waiting = self.queue.iter().chain(self.hosted.iter().flat_map(|h| h.seated.iter()));
+        let Some(q) = waiting.copied().find(|q| q.client == c) else {
+            return false; // not in Quick Match
+        };
+        self.withdraw(c);
+        let name = net.name(c).to_string();
+        if let Some(d) = self.dropped.get_mut(&key) {
+            d.remove(&name.to_lowercase());
+        }
+        let room = self.running[&key].clone();
+        net.log(&format!("casino: {name} rejoins {room}"));
+        self.start_match(net, vec![q], room, true);
+        self.matchmake(net); // the seat they leave may be someone else's
+        true
     }
 
     /// The host starts their game (`start`): only when every seat is taken.
@@ -563,6 +685,7 @@ impl Casino {
     pub fn game_over(&mut self, net: &mut Net, key: &str) {
         self.running.remove(key);
         self.dropped.remove(key);
+        self.locks.remove(key);
         self.arriving.retain(|_, k| k != key);
         if self.hosted.iter().any(|h| h.key == key) {
             self.remove_hosted(key);
@@ -599,6 +722,9 @@ impl Casino {
                 names.remove(&name);
                 continue;
             }
+            if self.locks.contains_key(key) {
+                continue; // with its password only: the way back is in their list (`choose`)
+            }
             if net.is_served(&self.running[key]) && last.as_ref().is_none_or(|(lt, lk)| (t, key) > (*lt, lk)) {
                 last = Some((t, key.clone()));
             }
@@ -618,7 +744,10 @@ impl Casino {
     /// The hosted game a waiting player gets: their own network's, else the newest; not one they
     /// left with Back while there is another.
     fn pick(&mut self, net: &Net, c: ClientId) -> Option<usize> {
-        let free: Vec<usize> = (0..self.hosted.len()).rev().filter(|&i| self.hosted[i].seated.len() < self.hosted[i].players).collect();
+        let free: Vec<usize> = (0..self.hosted.len())
+            .rev()
+            .filter(|&i| self.hosted[i].seated.len() < self.hosted[i].players && !self.locks.contains_key(&self.hosted[i].key))
+            .collect();
         if free.is_empty() {
             return None;
         }
@@ -665,6 +794,7 @@ impl Casino {
                     let h = &self.hosted[i];
                     h.seated.len() < h.players
                         && self.home(h.addr, addr)
+                        && !self.locks.contains_key(&h.key) // also at home: only with its password
                         && !self.declined(net, q.client, &h.key)
                         && !self.was_kicked(net, q.client, h)
                 });
@@ -743,30 +873,47 @@ impl Casino {
     /// seats, same network (0/1), the host starts it (0/1)]`, their own network's first, then the
     /// newest, and always the one they sit in (the client finds its seat among these); and the list
     /// id of the game they sit in (0: none).
+    ///
+    /// A game that knows passwords (`hello` with `lock`) gets two more fields, `[…, password
+    /// (0/1), way back (0/1)]`, and first the running matches with a password it may go back into
+    /// (`way back` 1: its seat; picked with the password). Older games are not offered games with
+    /// a password.
     fn games_for(&self, net: &Net, c: ClientId) -> (Vec<Value>, u32) {
         let addr = net.addr(c);
+        let locks = net.locks(c);
         let seat = self.hosted.iter().find(|h| h.seated.iter().any(|q| q.client == c)).map_or(0, |h| h.list_id);
         let mut games: Vec<&Hosted> = self
             .hosted
             .iter()
             .rev()
             .filter(|h| h.list_id == seat || (h.seated.len() < h.players && !self.was_kicked(net, c, h)))
+            .filter(|h| locks || !self.locks.contains_key(&h.key))
             .collect();
         games.sort_by_key(|h| !self.home(h.addr, addr)); // stable: newest first within
-        if let Some(p) = games.iter().position(|h| h.list_id == seat).filter(|&p| p >= GAMES_MAX) {
+        let hero_index = |hero: Option<&str>| hero.and_then(|n| HEROES.iter().position(|&x| x == n)).map_or(-1, |i| i as i64);
+        let mut list: Vec<Value> = Vec::new();
+        if locks {
+            for (_, l) in self.ways_back(net, c).into_iter().take(GAMES_MAX / 2) {
+                list.push(json!([l.list_id, l.host, hero_index(l.hero), l.players, l.players, 0, 0, 1, 1]));
+            }
+        }
+        let room = GAMES_MAX - list.len();
+        if let Some(p) = games.iter().position(|h| h.list_id == seat).filter(|&p| p >= room) {
             let own = games.remove(p);
-            games.truncate(GAMES_MAX - 1);
+            games.truncate(room - 1);
             games.push(own); // it sorts after all the others shown
         }
-        let games = games
-            .into_iter()
-            .take(GAMES_MAX)
-            .map(|h| {
-                let hero = h.hero.and_then(|n| HEROES.iter().position(|&x| x == n)).map_or(-1, |i| i as i64);
-                json!([h.list_id, h.host, hero, h.seated.len(), h.players, self.home(h.addr, addr) as u8, h.approve as u8])
-            })
-            .collect();
-        (games, seat)
+        list.extend(games.into_iter().take(room).map(|h| {
+            let home = self.home(h.addr, addr) as u8;
+            let mut e = json!([h.list_id, h.host, hero_index(h.hero), h.seated.len(), h.players, home, h.approve as u8]);
+            if locks {
+                let a = e.as_array_mut().unwrap();
+                a.push(json!(self.locks.contains_key(&h.key) as u8));
+                a.push(json!(0));
+            }
+            e
+        }));
+        (list, seat)
     }
 
     /// Brings every waiting player's list up to date: EVENT CASINO_CANCEL_MATCHMAKING (10,
@@ -883,6 +1030,9 @@ impl Casino {
         for (i, q) in group.iter().enumerate() {
             if m.hosted {
                 self.arriving.insert(q.client, key.clone());
+                if let Some(l) = self.locks.get_mut(&key) {
+                    l.admitted.insert(q.client);
+                }
             }
             let b = format!("naf://rg.com:80/{room}?hosted={}", if i == 0 { "yes" } else { "no" });
             reply(net, q.client, EVENT, 31, q.ch, |w| {

@@ -33,7 +33,7 @@ use crate::wire::{frame, hex, CH_SYSTEM};
 use indexmap::IndexMap;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 pub const PROTOCOL_VERSION: u64 = 1;
 pub const MAX_PACKET: usize = 2048; // the engine's shared net buffer
@@ -51,6 +51,26 @@ const DEAD_ROOM_MS: u64 = 60_000;
 /// Picks: a few at once, then one per PICK_MS (each one can change every waiting chooser's list).
 const PICK_MS: u64 = 500;
 const PICK_BURST: u64 = 4;
+/// A game's password (`serve` with `pw`): PW_MIN..=PW_MAX letters and digits, any case (the
+/// game's font has capitals only; a phone or a game pad enters it letter by letter). At least 6:
+/// even digits only (10^6) then hold for weeks against the limits below.
+pub const PW_MIN: usize = 6;
+pub const PW_MAX: usize = 12;
+/// Wrong passwords: a few at once, then one per PW_MS per connection, one per PW_NET_MS per
+/// network (an IPv4 address, an IPv6 /48: a new connection does not start afresh) and one per
+/// PW_GAME_MS per game (from everyone: guesses spread over many networks gain nothing). Even the
+/// right password is refused while it is too soon (`slow`). A network's first PW_FREE wrong ones
+/// for a game are not held back by the game's limit (they count in it all the same): others
+/// guessing cannot keep out a player who has not guessed wrong (or only mistyped). A game keeps
+/// count of PW_GAME_NETS networks; one more is held back like those that guessed wrong.
+const PW_MS: u64 = 2_000;
+const PW_BURST: u64 = 5;
+const PW_NET_MS: u64 = 5_000;
+const PW_NET_BURST: u64 = 10;
+const PW_GAME_MS: u64 = 2_000;
+const PW_GAME_BURST: u64 = 30;
+const PW_FREE: u32 = 3;
+const PW_GAME_NETS: usize = 1_000;
 const LOBBY: &str = "CasinoSystem";
 const LOBBY_KEY: &str = "casinosystem";
 
@@ -73,12 +93,17 @@ pub struct Client {
     pub addr: Option<IpAddr>,
     /// Its game lets the player choose a hosted game (`hello` with `pick`, since 2026-11-25).
     pub picks: bool,
+    /// Its game knows games with a password (`hello` with `lock`): it is offered them and asked
+    /// for the password; older games never see them.
+    pub locks: bool,
     room: Option<String>,
     serves: Option<String>,
     /// The hosting session's key from `serve` (its next link proves with it that it is the host).
     host_key: Option<String>,
     /// Pick rate limit: picks are taken while this is not ahead of the clock.
     pick_at: u64,
+    /// Wrong password rate limit (like `pick_at`).
+    pw_at: u64,
     pub last_seen: u64,
     greeted: HashSet<String>,
     out: Sink,
@@ -139,6 +164,9 @@ impl Net {
     }
     pub fn picks(&self, c: ClientId) -> bool {
         self.clients.get(&c).is_some_and(|c| c.picks)
+    }
+    pub fn locks(&self, c: ClientId) -> bool {
+        self.clients.get(&c).is_some_and(|c| c.locks)
     }
     pub fn name(&self, c: ClientId) -> &str {
         self.clients.get(&c).and_then(|c| c.name.as_deref()).unwrap_or("?")
@@ -215,6 +243,8 @@ pub struct Relay {
     orphans: HashMap<String, Orphan>,
     /// Rooms whose host did not come back: room key -> until when anyone entering is sent away.
     dead: HashMap<String, u64>,
+    /// Wrong password rate limit per network (like `Client::pw_at`).
+    pw_nets: HashMap<IpAddr, u64>,
 }
 
 fn valid_name(s: &str) -> bool {
@@ -227,6 +257,67 @@ fn valid_key(s: &str) -> bool {
 
 fn valid_room(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// A game's password as the relay keeps it (upper case), if this is one ([`PW_MIN`], [`PW_MAX`]).
+pub fn password(s: &str) -> Option<String> {
+    let ok = (PW_MIN..=PW_MAX).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    ok.then(|| s.to_ascii_uppercase())
+}
+
+/// Is `given` (any case) this password? It takes as long wherever they differ.
+fn same_password(want: &str, given: &str) -> bool {
+    let (a, b) = (want.as_bytes(), given.as_bytes());
+    let mut diff = u8::from(a.len() != b.len());
+    for i in 0..PW_MAX {
+        diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).map_or(0, u8::to_ascii_uppercase);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// The network a wrong password counts for: an IPv4 address (also IPv4-mapped), an IPv6 /48 (what
+/// one home or server is commonly given: a /64 would let one of them guess from 65,536 networks).
+fn pw_network(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let s = v6.segments();
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+            }
+        },
+        v4 => v4,
+    }
+}
+
+/// A rate limit's next free time from `at` (`burst` at once, then one per `ms`).
+fn rate_next(at: u64, now: u64, ms: u64, burst: u64) -> u64 {
+    at.max(now.saturating_sub((burst - 1) * ms))
+}
+
+/// A game's wrong passwords (crate::casino keeps them with its password, crate::relay `pick`
+/// counts them): its rate limit's next free time, and how many came from each network.
+#[derive(Default)]
+pub struct Guesses {
+    at: u64,
+    nets: HashMap<IpAddr, u32>,
+}
+
+impl Guesses {
+    /// Is this network's guess heard even while the game's limit holds the others back (it has
+    /// guessed wrong fewer than PW_FREE times)?
+    fn fresh(&self, net: Option<IpAddr>) -> bool {
+        net.is_some_and(|n| self.nets.get(&n).map_or(self.nets.len() < PW_GAME_NETS, |&k| k < PW_FREE))
+    }
+
+    fn wrong(&mut self, net: Option<IpAddr>, next: u64) {
+        self.at = next;
+        if let Some(n) = net {
+            if self.nets.len() < PW_GAME_NETS || self.nets.contains_key(&n) {
+                *self.nets.entry(n).or_insert(0) += 1;
+            }
+        }
+    }
 }
 
 impl Relay {
@@ -257,6 +348,7 @@ impl Relay {
             next_reap: 0,
             orphans: HashMap::new(),
             dead: HashMap::new(),
+            pw_nets: HashMap::new(),
         }
     }
 
@@ -278,10 +370,12 @@ impl Relay {
                 name: None,
                 addr,
                 picks: false,
+                locks: false,
                 room: None,
                 serves: None,
                 host_key: None,
                 pick_at: 0,
+                pw_at: 0,
                 last_seen: now,
                 greeted: HashSet::new(),
                 out,
@@ -333,7 +427,7 @@ impl Relay {
             "pick" => {
                 if let Some(id) = m.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()) {
                     if self.pick_allowed(c) {
-                        self.casino.choose(&mut self.net, c, id);
+                        self.pick(c, id, m.get("pw").and_then(Value::as_str));
                     }
                 }
             }
@@ -402,7 +496,9 @@ impl Relay {
         let cl = self.net.clients.get_mut(&c).unwrap();
         cl.name = Some(name.clone());
         cl.picks = m.get("pick").and_then(Value::as_bool) == Some(true);
-        self.ctl(c, json!({"t": "welcome", "v": PROTOCOL_VERSION, "id": format!("c{c}"), "name": name}));
+        cl.locks = m.get("lock").and_then(Value::as_bool) == Some(true);
+        // `lock`: this relay keeps games with a password (a host's game serves one only then)
+        self.ctl(c, json!({"t": "welcome", "v": PROTOCOL_VERSION, "id": format!("c{c}"), "name": name, "lock": true}));
     }
 
     /// create: make the room (joins it if it exists and has space: two players creating the same
@@ -417,6 +513,23 @@ impl Relay {
             // sent there before its host was gone: nothing will ever start in it
             self.net.log(&format!("{} -> {room_name}: its host is gone", self.net.name(c)));
             return self.close(c, 4003, "host gone");
+        }
+        // a game with a password: only the players the casino sent there get in, not whoever
+        // knows its room's name (nor a dropped player's name); the others hear what they would
+        // of a room that is not there, so names cannot be tried out to find it
+        let not_found = json!({"t": "error", "op": op, "room": room_name, "code": "not_found"});
+        let inside = self.net.clients[&c].room.as_deref() == Some(key.as_str());
+        if !inside && !self.casino.may_enter(c, &key) {
+            self.net.log(&format!("{} -> {room_name}: refused, it has a password", self.net.name(c)));
+            return self.ctl(c, not_found);
+        }
+        // a hosted game's room (HOST_…, or one a game server serves) is made only for the players
+        // the matchmaker sends there: no one makes it by its name first (they would be in it when
+        // the host's game comes to serve it, e.g. after a relay restart)
+        let reserved = key.starts_with("host_") || self.net.is_served(&key);
+        if reserved && !self.rooms.contains_key(&key) && !self.net.expected.contains_key(&key) {
+            self.net.log(&format!("{} -> {room_name}: refused, a hosted game's room", self.net.name(c)));
+            return self.ctl(c, not_found);
         }
         self.casino.entering(&self.net, c, &key);
         if let Some(cur) = self.net.clients[&c].room.clone() {
@@ -485,6 +598,16 @@ impl Relay {
             return self.ctl(c, json!({"t": "error", "op": "serve", "code": "bad_room"}));
         };
         let key = room_name.to_lowercase();
+        // `pw`: only players who give it get in; one the relay cannot keep is refused, never
+        // dropped (the game would be open to anyone)
+        let pw = match m.get("pw") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(v) => match v.as_str().and_then(password) {
+                Some(pw) => Some(pw),
+                None => return self.ctl(c, json!({"t": "error", "op": "serve", "room": room_name, "code": "bad_pw"})),
+            },
+        };
         let host_key = m.get("key").and_then(Value::as_str).filter(|k| valid_key(k)).map(str::to_string);
         let running = m.get("running").and_then(Value::as_bool) == Some(true);
         if self.net.clients[&c].room.is_some() {
@@ -494,7 +617,8 @@ impl Relay {
         // Whose room is it? Served by another connection: this host's earlier link if it has the
         // same key. Its started match's server left less than HOST_BACK_MS ago: that host's (an
         // older host, without a key, only after a lost link). A match room without a server and
-        // without a started match (a `QM_n` room): no one's, a new game must not get into it.
+        // without a started match (a `QM_n` room): no one's, a new game must not get into it; nor
+        // into a room players made by its name (they would be in the game's room) or the lobby.
         let old = self.net.servers.get(&key).copied().filter(|&o| o != c);
         let back = if let Some(o) = old {
             if host_key.is_none() || self.net.clients[&o].host_key != host_key {
@@ -508,7 +632,10 @@ impl Relay {
             }
             true
         } else {
-            let left = self.rooms.get(&key).is_some_and(|r| matches!(r.bot, Bot::Game(_)));
+            let left = self.rooms.get(&key).is_some_and(|r| match r.bot {
+                Bot::Game(_) | Bot::Casino => true,
+                Bot::Plain => !r.members.is_empty(),
+            });
             if left && self.net.servers.get(&key) != Some(&c) {
                 return self.ctl(c, taken());
             }
@@ -550,7 +677,7 @@ impl Relay {
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).filter(|n| valid_name(n)).take(8).collect())
                 .unwrap_or_default();
-            return self.casino.adopt(&mut self.net, &key, room_name, &held);
+            return self.casino.adopt(&mut self.net, &key, room_name, &held, pw);
         }
         // A host player's game (rg.HostServer): Quick Match fills its room with `players` players.
         if let Some(n) = m.get("players").and_then(Value::as_f64) {
@@ -563,6 +690,7 @@ impl Relay {
                     addr: self.net.addr(c),
                     owner: Some(c),
                     approve: m.get("approve").and_then(Value::as_bool) == Some(true),
+                    pw,
                 };
                 self.casino.add_hosted(&mut self.net, offer);
             }
@@ -797,6 +925,50 @@ impl Relay {
         true
     }
 
+    /// A pick: a game with a password takes the player only with it (`pw`, any case). Refused:
+    /// `pick_refused` with `password` (none or a wrong one) or `slow` (too many wrong ones lately,
+    /// from this connection, its network or for this game; `ms` until the next one is heard). The
+    /// game's limit does not hold back a network's first PW_FREE wrong ones (`Guesses::fresh`). An
+    /// older game is never offered such a game, and an id that is no one's to ask for (a running
+    /// match's, not this player's way back): the pick is answered like one for a game that is
+    /// gone. The password is never logged.
+    fn pick(&mut self, c: ClientId, id: u32, pw: Option<&str>) {
+        let key = if self.net.locks(c) { self.casino.locked_game(&self.net, c, id) } else { None };
+        let Some(key) = key else {
+            return self.casino.choose(&mut self.net, c, id, false);
+        };
+        let refused = |code: &str, ms: u64| json!({"t": "pick_refused", "id": id, "code": code, "ms": ms});
+        let Some(given) = pw.filter(|p| !p.is_empty()) else {
+            return self.ctl(c, refused("password", 0));
+        };
+        let now = self.net.now;
+        let net = self.net.addr(c).map(pw_network);
+        let mine = self.net.clients.get(&c).map_or(0, |cl| rate_next(cl.pw_at, now, PW_MS, PW_BURST));
+        let theirs = rate_next(net.and_then(|n| self.pw_nets.get(&n).copied()).unwrap_or(0), now, PW_NET_MS, PW_NET_BURST);
+        let (game, fresh) = self
+            .casino
+            .guesses(&key)
+            .map_or((0, false), |g| (rate_next(g.at, now, PW_GAME_MS, PW_GAME_BURST), g.fresh(net)));
+        let next = if fresh { mine.max(theirs) } else { mine.max(theirs).max(game) };
+        if next > now {
+            return self.ctl(c, refused("slow", next - now));
+        }
+        if !self.casino.password(&key).is_some_and(|want| same_password(want, given)) {
+            if let Some(cl) = self.net.clients.get_mut(&c) {
+                cl.pw_at = mine + PW_MS;
+            }
+            if let Some(n) = net {
+                self.pw_nets.insert(n, theirs + PW_NET_MS);
+            }
+            if let Some(g) = self.casino.guesses(&key) {
+                g.wrong(net, game + PW_GAME_MS);
+            }
+            self.net.log(&format!("{} gave a wrong password for game {id}", self.net.name(c)));
+            return self.ctl(c, refused("password", 0));
+        }
+        self.casino.choose(&mut self.net, c, id, true);
+    }
+
     /// Timers: keep-alives, lock timeouts, waiting game rooms, hosts that do not come back, idle
     /// connections. Call it often (every few hundred ms).
     pub fn tick(&mut self, now: u64) {
@@ -840,6 +1012,8 @@ impl Relay {
             }
             // rooms announced by the matchmaker that nobody entered
             self.net.expected.retain(|_, e| e.until + 60_000 > now);
+            // networks whose wrong passwords no longer count
+            self.pw_nets.retain(|_, &mut at| rate_next(at, now, PW_NET_MS, PW_NET_BURST) == at);
         }
     }
 
@@ -849,8 +1023,9 @@ impl Relay {
 
     fn room_list(&self) -> Vec<Value> {
         self.rooms
-            .values()
-            .map(|r| json!({"name": r.name, "players": r.members.len(), "max": r.max, "lobby": r.permanent}))
+            .iter()
+            .filter(|(key, _)| !self.casino.is_locked(key)) // games with a password are not listed
+            .map(|(_, r)| json!({"name": r.name, "players": r.members.len(), "max": r.max, "lobby": r.permanent}))
             .collect()
     }
 
@@ -881,5 +1056,39 @@ fn greet(net: &mut Net, members: &[ClientId], key: &str) {
                 (cl.out)(Out::Binary(hello.clone()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passwords() {
+        assert_eq!(password("ab12cd").as_deref(), Some("AB12CD"));
+        assert_eq!(password("123456").as_deref(), Some("123456"));
+        assert_eq!(password("ABCDEFGHIJKL").as_deref(), Some("ABCDEFGHIJKL"));
+        assert_eq!(password(""), None);
+        assert_eq!(password("AB12C"), None, "shorter than PW_MIN");
+        assert_eq!(password("ABCDEFGHIJKLM"), None, "longer than PW_MAX");
+        assert_eq!(password("AB CDEF"), None);
+        assert_eq!(password("Ž12345"), None);
+        assert!(same_password("AB12CD", "ab12cd"));
+        assert!(same_password("AB12CD", "AB12CD"));
+        assert!(!same_password("AB12CD", "AB12C"));
+        assert!(!same_password("AB12CD", "AB12CD0"));
+        assert!(!same_password("AB12CD", "AB12CE"));
+        assert!(!same_password("AB12CD", ""));
+        assert!(!same_password("AB12CD", &"AB12CD".repeat(100)));
+    }
+
+    #[test]
+    fn password_networks() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(pw_network(ip("81.2.3.4")), ip("81.2.3.4"));
+        assert_eq!(pw_network(ip("::ffff:81.2.3.4")), ip("81.2.3.4"));
+        assert_eq!(pw_network(ip("2a02:1:2:3:aaaa::1")), ip("2a02:1:2::"));
+        assert_eq!(pw_network(ip("2a02:1:2:ffff::1")), ip("2a02:1:2::"), "one /48");
+        assert_ne!(pw_network(ip("2a02:1:3::1")), ip("2a02:1:2::"));
     }
 }
